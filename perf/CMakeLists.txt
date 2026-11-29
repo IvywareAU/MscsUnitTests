@@ -174,6 +174,13 @@ if(EXISTS ${_crypto_backend} AND EXISTS ${_tc}/P2PeerSeal.cpp AND
         target_compile_definitions(crypto_bench PRIVATE PERF_COUNT_ALLOCS)
         target_link_libraries(crypto_bench PRIVATE OpenSSL::Crypto)
     endif()
+    # Targetcore 3.13 (plan T1c) moved EcdhP256 / EcdsaP256 to their own TU and,
+    # on Windows, to OpenSSL by default. p2pcng_ec carries that TU, the define that
+    # compiles the CNG versions out, and libcrypto; it is an empty target for
+    # TARGETCORE_EC_BACKEND=cng. Absent in an older Targetcore, which needs nothing.
+    if(TARGET p2pcng_ec)
+        target_link_libraries(crypto_bench PRIVATE p2pcng_ec)
+    endif()
     add_test(NAME crypto_bench COMMAND crypto_bench 1)
     set_tests_properties(crypto_bench PROPERTIES TIMEOUT 600 LABELS measure)
 else()
