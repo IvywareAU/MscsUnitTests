@@ -1776,6 +1776,35 @@ add_test(NAME p2p_authchannel COMMAND p2p_authchannel 7836)
 set_tests_properties(p2p_authchannel PROPERTIES
     TIMEOUT 180 RESOURCE_LOCK loopback_7836 LABELS security)
 
+# p2p_debughub / p2p_debughub_refuse: the in-process debug hub, debug-hub-v0
+# (TargetcoreTools/docs/debug-hub-v0.md). Built and run only when Targetcore is
+# configured with -DP2P_DEBUG_HUB=ON: without it the library has no debug hub
+# and these would test nothing.
+#   p2p_debughub: StartupP2Pmsg brings the debug hub up from the environment,
+#     an in-process TargetcoreTools.Debugger logs in over TCP with RequireAuth
+#     on both ends, DbgHello/Tree/Pumps/Watch answer per the spec, 10,000
+#     messages through a node hub are each reported once with matching decoded
+#     fields or counted as dropped, and the node keeps working after DbgBye.
+#   p2p_debughub_refuse: an adapter key not on allow.txt cannot attach, and
+#     with P2P_DEBUG_HUB_PORT unset nothing listens.
+# Ports are below 32768: the debug hub's port goes through the signed-short
+# ServiceFactory, refer the spec's P2P_DEBUG_HUB_PORT row.
+if(P2P_DEBUG_HUB)
+    add_executable(p2p_debughub p2p_debughub.cpp)
+    _mscs_test_common(p2p_debughub)
+    target_link_libraries(p2p_debughub PRIVATE targetcore msgcore p2pplatform)
+    add_test(NAME p2p_debughub COMMAND p2p_debughub 7843)
+    set_tests_properties(p2p_debughub PROPERTIES
+        TIMEOUT 240 RESOURCE_LOCK loopback_7843 LABELS debughub)
+
+    add_executable(p2p_debughub_refuse p2p_debughub_refuse.cpp)
+    _mscs_test_common(p2p_debughub_refuse)
+    target_link_libraries(p2p_debughub_refuse PRIVATE targetcore msgcore p2pplatform)
+    add_test(NAME p2p_debughub_refuse COMMAND p2p_debughub_refuse 7861)
+    set_tests_properties(p2p_debughub_refuse PROPERTIES
+        TIMEOUT 120 RESOURCE_LOCK loopback_7861 LABELS "debughub;security")
+endif()
+
 # p2p_restartkeyx: does a connection Targetcore RESTARTS by itself agree keys
 # again? Finding F-L7-2 (P2PeerLan, 2026-10-14). P2PeerCon::Restart reuses the
 # connection object, and its agreement state (m_bKeyXDone, the ECDH pair, the
