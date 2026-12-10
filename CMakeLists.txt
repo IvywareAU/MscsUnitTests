@@ -1807,6 +1807,18 @@ if(P2P_DEBUG_HUB)
     add_test(NAME p2p_debughub_refuse COMMAND p2p_debughub_refuse 7865)
     set_tests_properties(p2p_debughub_refuse PROPERTIES
         TIMEOUT 120 RESOURCE_LOCK loopback_7865 LABELS "debughub;security")
+
+    # p2p_debughub_hold: debug-hub-v1 (TargetcoreTools/docs/debug-hub-v1.md,
+    # D2): a breakpoint holds a message before its handler runs, step
+    # dispatches it and stops the pump at its next message, pause stops the
+    # next one, continue releases, and DbgBye or a lost link releases every
+    # hold and clears the breakpoints.
+    add_executable(p2p_debughub_hold p2p_debughub_hold.cpp)
+    _mscs_test_common(p2p_debughub_hold)
+    target_link_libraries(p2p_debughub_hold PRIVATE targetcore msgcore p2pplatform)
+    add_test(NAME p2p_debughub_hold COMMAND p2p_debughub_hold 7866)
+    set_tests_properties(p2p_debughub_hold PROPERTIES
+        TIMEOUT 120 RESOURCE_LOCK loopback_7866 LABELS debughub)
 endif()
 
 # p2p_restartkeyx: does a connection Targetcore RESTARTS by itself agree keys

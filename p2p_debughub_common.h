@@ -145,6 +145,24 @@ namespace dbgtest
             v.swap ( m_vTraffic );
             return v;
         }
+        //  v1: stop records received so far (taken)
+        std::vector<Record> TakeStops ( )
+        {
+            std::lock_guard<std::mutex> l ( m_mx );
+            std::vector<Record> v;
+            v.swap ( m_vStops );
+            return v;
+        }
+        //  v1: waits for at least one stop record; takes them all
+        bool WaitStops ( std::vector<Record>& vOut, DWORD ms )
+        {
+            std::unique_lock<std::mutex> l ( m_mx );
+            if ( !m_cv.wait_for ( l, std::chrono::milliseconds ( ms ), [&] { return !m_vStops.empty ( ); } ) )
+                return false;
+            vOut.clear ( );
+            vOut.swap ( m_vStops );
+            return true;
+        }
         size_t TrafficMessages ( )
         {
             std::lock_guard<std::mutex> l ( m_mx );
@@ -164,7 +182,7 @@ namespace dbgtest
             if ( pMsg )
             {
                 const std::wstring sId = pMsg->c_name ( ) ? pMsg->c_name ( ) : L"";
-                if ( sId == L"DbgReply" || sId == L"DbgTraffic" )
+                if ( sId == L"DbgReply" || sId == L"DbgTraffic" || sId == L"DbgStop" )
                 {
                     std::string sBody;
                     const size_t n = pMsg->DataSize ( );
@@ -178,6 +196,12 @@ namespace dbgtest
                         std::vector<Record> v = Parse ( sBody );
                         if ( !v.empty ( ) && !v.back ( ).empty ( ) && v.back ( )[0] == "end" )
                             m_bReplyEnd = true;
+                    }
+                    else if ( sId == L"DbgStop" )
+                    {
+                        for ( Record& r : Parse ( sBody ) )
+                            if ( !r.empty ( ) && !r[0].empty ( ) )
+                                m_vStops.push_back ( std::move ( r ) );
                     }
                     else
                     {
@@ -219,6 +243,7 @@ namespace dbgtest
         bool                     m_bReplyEnd = false;
         std::vector<std::string> m_vReply;
         std::vector<Record>      m_vTraffic;
+        std::vector<Record>      m_vStops;
         size_t                   m_nTrafficMsgs = 0;
         size_t                   m_nMaxPayload  = 0;
     };
