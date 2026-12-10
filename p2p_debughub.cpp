@@ -27,6 +27,8 @@
 //      s:wstr=v<k>. Every one appears exactly once as a msg record whose
 //      decoded fields match what was sent, or is accounted for by "dropped".
 //   5. DbgWatch 0, DbgBye (the link closes), and the node hub still works.
+//   6. Reattach straight after a bye (a debugger restart): the new link stays
+//      up and sees traffic. See ReattachPhase.
 //
 // Exit code: 0 pass, 1 fail, 2 setup, 3 inconclusive.
 //
@@ -110,6 +112,92 @@ static bool Has ( const std::vector<Record>& v, std::initializer_list<std::strin
         if ( b ) return true;
     }
     return false;
+}
+
+//  Starts an adapter hub that dials the debug hub. True once it has logged in
+static bool StartAdapter ( Adapter& a, HANDLE& h, const std::string& sKey, const std::string& sAcl
+                         , const std::wstring& sDebugAddr, short nPort )
+{
+    if ( a.SetIdentity ( sKey.c_str ( ) ) != p2pcng::IdOk || a.SetAllowList ( sAcl.c_str ( ) ) != p2pcng::IdOk )
+        return false;
+    a.RequireAuth ( true );
+    a.RequireRevocation ( false );
+    a.RequireSeal ( false );
+    h = a.SpawnHub ( );
+    P2PeerConWsa *pCon = P2PeerConWsa::ClientFactory ( sDebugAddr.c_str ( ), L"127.0.0.1", nPort );
+    if ( !h || !pCon )
+        return false;
+    a.PostP2PeerCon ( pCon );
+    return a.WaitLogin ( 15000 );
+}
+
+static void StopAdapter ( Adapter& a, HANDLE& h )
+{
+    a.CloseHub ( );
+    if ( h )
+    {
+        WaitForSingleObject ( h, 5000 );
+        CloseHandle ( h );
+        h = nullptr;
+    }
+}
+
+//  6. A second adapter attaches, says bye and leaves at once; a third attaches
+//     inside the 200 ms the debug hub used to wait before closing the second's
+//     link by ID. The third must keep its link and see traffic well past that.
+static void ReattachPhase ( const std::wstring& sDebugAddr, const std::string& sKey, const std::string& sAcl
+                          , short nPort, NodeHub& oNode )
+{
+    std::vector<Record> v;
+    ULONGLONG tBye = 0;
+    {
+        Adapter a2;
+        HANDLE  h2 = nullptr;
+        const bool b = StartAdapter ( a2, h2, sKey, sAcl, sDebugAddr, nPort );
+        Check ( b, "a second adapter logs in" );
+        if ( !b )
+        {
+            StopAdapter ( a2, h2 );
+            return;
+        }
+        Check ( a2.Request ( sDebugAddr, L"DbgBye", "", v ) && Has ( v, { "bye" } ), "second adapter: DbgBye -> bye" );
+        tBye = GetTickCount64 ( );
+        StopAdapter ( a2, h2 );                 // the adapter leaves first
+    }
+
+    Adapter a3;
+    HANDLE  h3 = nullptr;
+    const bool bIn = StartAdapter ( a3, h3, sKey, sAcl, sDebugAddr, nPort );
+    const ULONGLONG nIn = GetTickCount64 ( ) - tBye;
+    std::printf ( "           third adapter logged in %llu ms after the second one's bye\n", nIn );
+    Check ( bIn, "a third adapter logs in straight after the second one's bye" );
+    Check ( bIn && nIn < 200, "the reattach lands inside the old 200 ms close window (else this phase proves nothing)" );
+    if ( bIn )
+    {
+        Check ( a3.Request ( sDebugAddr, L"DbgWatch", "1", v ) && Has ( v, { "watching", "1" } ),
+                "reattached: DbgWatch 1 -> watching 1" );
+        // 120 messages over 1.2 s: past the old close and any reconnect delay
+        const int kReCount = 120;
+        for ( int k = 0; k < kReCount; ++k )
+        {
+            oNode.PostP2PeerMsg ( MakePing ( 100000 + k ) );
+            if ( k % 10 == 9 ) Sleep ( 100 );
+        }
+        Sleep ( 500 );
+        long long nSeen = 0, nDropped = 0;
+        for ( const Record& r : a3.TakeTraffic ( ) )
+        {
+            if ( r.size ( ) >= 2 && r[0] == "dropped" ) nDropped += std::stoll ( r[1] );
+            if ( r.size ( ) >= 9 && r[0] == "msg" && r[6] == "DbgTestPing" ) ++nSeen;
+        }
+        std::printf ( "           reattached adapter saw %lld of %d messages, dropped %lld\n", nSeen, kReCount, nDropped );
+        Check ( !a3.WaitClosed ( 0 ), "the reattached adapter's link is still up after 1.7 s" );
+        Check ( nSeen > 0 && nSeen + nDropped == kReCount, "the reattached adapter sees every message (or its drop)" );
+        Check ( a3.Request ( sDebugAddr, L"DbgPumps", "", v ), "the reattached adapter is still answered" );
+        Check ( a3.Request ( sDebugAddr, L"DbgBye", "", v ) && Has ( v, { "bye" } ), "reattached: DbgBye -> bye" );
+        Check ( a3.WaitClosed ( 5000 ), "the debug hub closed the reattached link after its bye" );
+    }
+    StopAdapter ( a3, h3 );
 }
 
 int main ( int argc, char *argv[] )
@@ -282,13 +370,29 @@ int main ( int argc, char *argv[] )
             Check ( WaitFor ( [&] { return oNode.m_nPings.load ( ) >= nBefore + 100; }, 10000 ),
                     "the node hub keeps working after detach" );
 
+            // Reattach straight after bye, as a debugger restart does. Found by the
+            // TargetcoreTools Phase 2 gate (DapAttachGateTest, 11 Dec 2026): after
+            // DbgBye the debug hub closed "the adapter connection" by its ID 200 ms
+            // later, and when the adapter had already gone and another attached in
+            // that window, the close hit the NEW link - the node took it as a
+            // detach and stopped watching. The adapter closes first here (its hub
+            // ends straight after the bye reply), which leaves that close pending.
+            oAdapter.CloseHub ( );
+            WaitForSingleObject ( hAdapter, 5000 );
+            CloseHandle ( hAdapter );
+            hAdapter = nullptr;
+            ReattachPhase ( sDebugAddr, sAdapterKey, sAdapterAcl, nPort, oNode );
+
             nExit = g_nFail ? 1 : 0;
             std::printf ( "\nRESULT: %s (%d check(s) failed)\n", nExit ? "FAIL" : "PASS", g_nFail );
         }
 
         oAdapter.CloseHub ( );
-        WaitForSingleObject ( hAdapter, 5000 );
-        CloseHandle ( hAdapter );
+        if ( hAdapter )
+        {
+            WaitForSingleObject ( hAdapter, 5000 );
+            CloseHandle ( hAdapter );
+        }
         oNode.CloseHub ( );
         WaitForSingleObject ( hNode, 5000 );
         CloseHandle ( hNode );

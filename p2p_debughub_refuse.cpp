@@ -41,7 +41,7 @@ static void Check ( bool b, const char *pszWhat )
 
 int main ( int argc, char *argv[] )
 {
-    const short nPort = ( argc >= 2 ) ? (short)atoi ( argv[1] ) : 7861;
+    const short nPort = ( argc >= 2 ) ? (short)atoi ( argv[1] ) : 7865;
     std::printf ( "=== p2p_debughub_refuse - debug-hub-v0 refusals (port %d) ===\n", (int)nPort );
     std::fflush ( stdout );
 

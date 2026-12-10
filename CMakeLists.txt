@@ -1785,10 +1785,13 @@ set_tests_properties(p2p_authchannel PROPERTIES
 #     on both ends, DbgHello/Tree/Pumps/Watch answer per the spec, 10,000
 #     messages through a node hub are each reported once with matching decoded
 #     fields or counted as dropped, and the node keeps working after DbgBye.
+#     Then a reattach straight after a bye keeps its link (the post-bye close
+#     hit the new link before fix 1, 11 Dec 2026).
 #   p2p_debughub_refuse: an adapter key not on allow.txt cannot attach, and
 #     with P2P_DEBUG_HUB_PORT unset nothing listens.
 # Ports are below 32768: the debug hub's port goes through the signed-short
-# ServiceFactory, refer the spec's P2P_DEBUG_HUB_PORT row.
+# ServiceFactory, refer the spec's P2P_DEBUG_HUB_PORT row. 7865, not 7861:
+# 7861-7864 are perf_fanout_chain's.
 if(P2P_DEBUG_HUB)
     add_executable(p2p_debughub p2p_debughub.cpp)
     _mscs_test_common(p2p_debughub)
@@ -1797,12 +1800,13 @@ if(P2P_DEBUG_HUB)
     set_tests_properties(p2p_debughub PROPERTIES
         TIMEOUT 240 RESOURCE_LOCK loopback_7843 LABELS debughub)
 
+    #   STATUS: PASSES        (measured 2026-12-11, Windows Debug, flagged)
     add_executable(p2p_debughub_refuse p2p_debughub_refuse.cpp)
     _mscs_test_common(p2p_debughub_refuse)
     target_link_libraries(p2p_debughub_refuse PRIVATE targetcore msgcore p2pplatform)
-    add_test(NAME p2p_debughub_refuse COMMAND p2p_debughub_refuse 7861)
+    add_test(NAME p2p_debughub_refuse COMMAND p2p_debughub_refuse 7865)
     set_tests_properties(p2p_debughub_refuse PROPERTIES
-        TIMEOUT 120 RESOURCE_LOCK loopback_7861 LABELS "debughub;security")
+        TIMEOUT 120 RESOURCE_LOCK loopback_7865 LABELS "debughub;security")
 endif()
 
 # p2p_restartkeyx: does a connection Targetcore RESTARTS by itself agree keys
