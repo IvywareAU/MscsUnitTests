@@ -1819,6 +1819,17 @@ if(P2P_DEBUG_HUB)
     add_test(NAME p2p_debughub_hold COMMAND p2p_debughub_hold 7866)
     set_tests_properties(p2p_debughub_hold PROPERTIES
         TIMEOUT 120 RESOURCE_LOCK loopback_7866 LABELS debughub)
+
+    # p2p_debughub_write: debug-hub-v2 (TargetcoreTools/docs/debug-hub-v2.md,
+    # D3): with P2P_DEBUG_HUB_WRITE=1 a held message is edited before its
+    # handler runs (all or none), messages are injected as text, hex or an
+    # image from DbgWatch 2, and without the variable neither is served.
+    add_executable(p2p_debughub_write p2p_debughub_write.cpp)
+    _mscs_test_common(p2p_debughub_write)
+    target_link_libraries(p2p_debughub_write PRIVATE targetcore msgcore p2pplatform)
+    add_test(NAME p2p_debughub_write COMMAND p2p_debughub_write 7867)
+    set_tests_properties(p2p_debughub_write PROPERTIES
+        TIMEOUT 120 RESOURCE_LOCK loopback_7867 LABELS debughub)
 endif()
 
 # p2p_restartkeyx: does a connection Targetcore RESTARTS by itself agree keys
