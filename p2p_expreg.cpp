@@ -185,30 +185,42 @@ static std::string N(const wchar_t* w)
 // Registry inspection. Both callers run on the expump thread, which is the
 // only thread that inserts into or removes from these lists.
 // ---------------------------------------------------------------------------
-static bool RegHas(CListRegHubs& oList, const std::wstring& strWant)
+// The list is a CList (m_oCListRegHubs) up to Targetcore 3.15 and a std::list
+// (m_oListRegHubs) after the MFC -> std substitution; both are walked here.
+template <class List, class Fn>
+static void RegWalk(List& oList, Fn fn)
+{
+    if constexpr (requires { oList.begin(); })
+    {
+        for (SP2PexpRegHub& oReg : oList)
+            if (!fn(oReg)) return;
+    }
+    else
+    {
+        POSITION pos = oList.GetHeadPosition();
+        while (pos)
+            if (!fn(oList.GetNext(pos))) return;
+    }
+}
+
+template <class List>
+static bool RegHas(List& oList, const std::wstring& strWant)
 {
     if (strWant.empty()) return false;
     CStringADDR strKey = strWant.c_str();
-    POSITION pos = oList.GetHeadPosition();
-    while (pos)
-    {
-        SP2PexpRegHub& oReg = oList.GetNext(pos);
-        if (strKey.CompareNoCase(oReg.strClient) == 0)
-            return true;
-    }
-    return false;
+    bool bFound = false;
+    RegWalk(oList, [&](SP2PexpRegHub& oReg)
+        { bFound = strKey.CompareNoCase(oReg.strClient) == 0; return !bFound; });
+    return bFound;
 }
 
-static void DumpReg(CListRegHubs& oList, const char* pszWhen)
+template <class List>
+static void DumpReg(List& oList, const char* pszWhen)
 {
     int n = 0;
-    std::printf("[expreg] m_oCListRegHubs %s:\n", pszWhen);
-    POSITION pos = oList.GetHeadPosition();
-    while (pos)
-    {
-        SP2PexpRegHub& oReg = oList.GetNext(pos);
-        std::printf("[expreg]   [%d] '%s'\n", n++, N(oReg.strClient.GetString()).c_str());
-    }
+    std::printf("[expreg] hub registry %s:\n", pszWhen);
+    RegWalk(oList, [&](SP2PexpRegHub& oReg)
+        { std::printf("[expreg]   [%d] '%s'\n", n++, N(oReg.strClient.GetString()).c_str()); return true; });
     if (!n) std::printf("[expreg]   <empty>\n");
     std::fflush(stdout);
 }
@@ -230,6 +242,15 @@ public:
     }
     virtual ~ProbeExplorer() {}
 
+private:
+    // The hub registry under either name (see RegWalk)
+    template <class Self>
+    static auto& RegHubsOf(Self* p)
+    {
+        if constexpr (requires { p->m_oListRegHubs; }) return p->m_oListRegHubs;
+        else                                          return p->m_oCListRegHubs;
+    }
+
 protected:
     virtual msgRESULT On_P2PexpCtrl(P2PeerMsg* pMsg) override
     {
@@ -245,16 +266,16 @@ protected:
 
         std::printf("[expreg] EXPLORER processed a P2PexpumpCtrl claiming source '%s'\n",
                     N(strSource.c_str()).c_str());
-        DumpReg(m_oCListRegHubs, "registration");
+        DumpReg(RegHubsOf(this), "registration");
 
         if (!g_strGhost.empty() && strSource == g_strGhost)
         {
-            g_bGhostAfterReg = RegHas(m_oCListRegHubs, g_strGhost);
+            g_bGhostAfterReg = RegHas(RegHubsOf(this), g_strGhost);
             if (g_hRegGhost) SetEvent(g_hRegGhost);
         }
         else if (!g_strXCid.empty() && strSource == g_strXCid)
         {
-            g_bLegitAfterReg = RegHas(m_oCListRegHubs, g_strXCid);
+            g_bLegitAfterReg = RegHas(RegHubsOf(this), g_strXCid);
 
             // Ask for the BROADCAST, once. QueryP2PmsgExp_Hub() with no
             // destination posts an UNADDRESSED P2PexpumpHub into this expump,
@@ -284,18 +305,18 @@ protected:
 
         if (bOurs)
         {
-            g_bLegitBeforeClose = RegHas(m_oCListRegHubs, g_strXCid);
-            g_bGhostBeforeClose = RegHas(m_oCListRegHubs, g_strGhost);
-            DumpReg(m_oCListRegHubs, "immediately BEFORE the reaper runs");
+            g_bLegitBeforeClose = RegHas(RegHubsOf(this), g_strXCid);
+            g_bGhostBeforeClose = RegHas(RegHubsOf(this), g_strGhost);
+            DumpReg(RegHubsOf(this), "immediately BEFORE the reaper runs");
         }
 
         conRESULT conResult = P2PeerExplorer::On_XCidConClose(pCon);
 
         if (bOurs)
         {
-            g_bLegitAfterClose = RegHas(m_oCListRegHubs, g_strXCid);
-            g_bGhostAfterClose = RegHas(m_oCListRegHubs, g_strGhost);
-            DumpReg(m_oCListRegHubs, "immediately AFTER the reaper ran");
+            g_bLegitAfterClose = RegHas(RegHubsOf(this), g_strXCid);
+            g_bGhostAfterClose = RegHas(RegHubsOf(this), g_strGhost);
+            DumpReg(RegHubsOf(this), "immediately AFTER the reaper ran");
             if (g_hClosed) SetEvent(g_hClosed);
         }
         return conResult;
