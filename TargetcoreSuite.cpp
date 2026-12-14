@@ -2050,6 +2050,62 @@ static void Test_NetAddrFastPath()
 }
 
 // ---------------------------------------------------------------------------
+// PerformP2PeventNotn: a sink callback that closes ITS OWN sink.
+// Until Targetcore 3.16.1 the walk read the closed sink's pTarget after the
+// callback returned, from freed memory: in Debug the fill read as a target and
+// the pump lookup threw ("P2PmsgPumpID=... not started"). The walk now works
+// from a copy of the sink. A second sink registered after the first must
+// still be notified, exactly once, and the self-closing sink must be gone.
+namespace EventNotnSelfClose
+{
+    static P2PeventSinkID s_nSelf   = 0;
+    static int            s_nSelfCalls  = 0;
+    static int            s_nOtherCalls = 0;
+
+    static void WINAPI SelfClosing(P2PeventSinkID nSinkID, DWORD_PTR, const P2Pevent&)
+    {
+        s_nSelfCalls++;
+        CloseP2PeventSink(nSinkID);
+    }
+    static void WINAPI Counting(P2PeventSinkID, DWORD_PTR, const P2Pevent&)
+    {
+        s_nOtherCalls++;
+    }
+}
+
+static void Test_EventNotnSelfClose()
+{
+    TF_CASE("PerformP2PeventNotn: a callback closing its own sink");
+    {
+        using namespace EventNotnSelfClose;
+        s_nSelfCalls = s_nOtherCalls = 0;
+        s_nSelf = CreateP2PeventSinkdebug(1, SelfClosing, true);
+        const P2PeventSinkID nOther = CreateP2PeventSinkdebug(2, Counting, true);
+        TF_CHECK(s_nSelf != 0 && nOther != 0 && s_nSelf != nOther);
+
+        P2Pevent oEvent;
+        oEvent.InitEvent(P2Pevent_LOG);
+        int nNotn = -1;
+        bool bThrew = false;
+        try { nNotn = PerformP2PeventNotn(&oEvent); }
+        catch (...) { bThrew = true; }
+        TF_CHECK(!bThrew);
+        TF_CHECK_EQ(s_nSelfCalls, 1);
+        TF_CHECK_EQ(s_nOtherCalls, 1);
+        TF_CHECK(nNotn >= 2);                       // other sinks may be registered too
+        TF_CHECK(!CloseP2PeventSink(s_nSelf));      // already closed by its callback
+
+        // A second walk reaches only the sink still open
+        try { PerformP2PeventNotn(&oEvent); }
+        catch (...) { bThrew = true; }
+        TF_CHECK(!bThrew);
+        TF_CHECK_EQ(s_nSelfCalls, 1);
+        TF_CHECK_EQ(s_nOtherCalls, 2);
+        TF_CHECK(CloseP2PeventSink(nOther));
+    }
+}
+
+// ---------------------------------------------------------------------------
 void RunTargetcoreSuite()
 {
     Test_NetAddrFastPath();
@@ -2072,4 +2128,5 @@ void RunTargetcoreSuite()
     Test_LoginAuth();
     Test_PayloadCypher();
     Test_EndToEndSeal();
+    Test_EventNotnSelfClose();
 }
