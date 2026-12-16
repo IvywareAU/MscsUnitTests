@@ -54,6 +54,13 @@
 //     bigger than one sealed body plus the addressing.
 //   Phase 2 (20 KB body) - over the old ~15 KB ceiling, under the 32 KB cap
 //     once the frame holds the body once. It must arrive.
+//   Phase 3 (a P3P BODY) - a message with an ID and a body of attributes and
+//     children (new P2PeerMsg(L"Id"), filled through r_datn()), carrying the
+//     plaintext as a blob AND as a wide string. Until 2026-12-13 the seal
+//     looked only at the raw payload, which such a message does not have, so
+//     it crossed the middle UNSEALED (TargetcoreMFC/UiBinding.md 4.8). It
+//     must now be sealed, the middle must find no plaintext in either
+//     encoding, and Carol must get the body back as the same tree.
 //
 // VERDICT = process EXIT CODE:
 //   0  PASS   no plaintext in the frame, frame ~one body, 20 KB arrives
@@ -86,6 +93,10 @@ static const P2PaddrSTR kDomain    = L"Seal.*";
 //  The body is this pattern repeated, so a plaintext fragment anywhere in the
 //  frame is found whatever offset the heap put it at.
 static const char kNeedle[] = "PLAINTEXT-artichoke-90210-";
+//  Phase 3's wide string, found in the frame as UTF-16 units (the wire's
+//  encoding on every platform), and its message ID
+static const wchar_t kWideNeedle[] = L"PLAINTEXT-artichoke-90210-wide";
+static const wchar_t kNamedId[]    = L"Seal.Named";
 
 static HANDLE g_hCarolGot = NULL;
 
@@ -96,6 +107,7 @@ static volatile bool     g_bMidSawAddress = false;   // control: Carol's address
 static volatile unsigned g_cbMidFrame     = 0;       // frame size of the last one
 static volatile unsigned g_cbMidBody      = 0;       // its (sealed) body size
 static volatile bool     g_bCarolExact    = false;
+static volatile bool     g_bMidSawWide    = false;   // phase 3: UTF-16 needle in the FRAME
 static volatile unsigned g_cbCarol        = 0;
 static std::vector<char> g_vExpect;                  // what Carol must get back
 
@@ -179,7 +191,10 @@ protected:
     //  carried - free blocks included, which is the whole point
     virtual msgRESULT PeekP2PeerMsg ( P2PeerMsg *pMsg ) override
     {
-        if ( m_eRole == RoleMiddle && pMsg && pMsg->DataSize() > 0 )
+        //  HasP3PBody as well as DataSize: a message with an ID and a P3P body
+        //  has no raw payload, and before 2026-12-13 it crossed this hub that
+        //  way, unsealed - a test that only looked at DataSize never saw it
+        if ( m_eRole == RoleMiddle && pMsg && ( pMsg->DataSize() > 0 || pMsg->HasP3PBody() ) )
         {
             const bool bSealed = pMsg->IsSealed ( );
             const void *pvImage = pMsg->PrepareP2Piomage ( ~(DWORD)0 );
@@ -196,6 +211,12 @@ protected:
                 vAddr.push_back ( (uint16_t)*p );
             const bool bAddr  = Contains ( pvImage, cbImage, &vAddr[0],
                                            vAddr.size ( ) * sizeof(uint16_t) );
+            std::vector<uint16_t> vWide;
+            for ( const wchar_t *p = kWideNeedle; *p; ++p )
+                vWide.push_back ( (uint16_t)*p );
+            const bool bWide  = Contains ( pvImage, cbImage, &vWide[0],
+                                           vWide.size ( ) * sizeof(uint16_t) );
+            if ( bWide ) g_bMidSawWide = true;
             pMsg->ReleaseP2Piomage ( );
 
             if ( bSealed ) g_bMidSawSealed  = true;
@@ -225,6 +246,73 @@ protected:
         pCon -> OnLogin  ( strThatP2Paddr );
         pCon -> LoginAck ( strThatP2Paddr, 0, 0 );
         return conHANDLED;
+    }
+
+    //  Phase 3: Carol gets the P3P body after her connection opened it, and
+    //  checks it is the same tree - the blob and the wide string, exactly
+    virtual msgRESULT On_P2PeerMsg ( P2PaddrSTR strP2Paddr, UINT nCode, P2Pmsg_t nMsg
+                                   , P2PeerMsg *pMsg, void *pvExtra
+                                   , P2P_MSGHANDLERINFO *pHandlerInfo ) override
+    {
+        if ( m_eRole != RoleCarol || !pMsg || !pMsg->c_name ( ) ||
+             wcscmp ( pMsg->c_name ( ), kNamedId ) != 0 )
+          return P2PeerHub::On_P2PeerMsg ( strP2Paddr, nCode, nMsg, pMsg, pvExtra, pHandlerInfo );
+        bool bExact = false;
+        try
+        {
+            //  IsSealed FIRST, and only then the body.  r_datn() returns the
+            //  message's one SELECTION object, and IsSealed reads the network
+            //  node through the same object - so a body reference taken first
+            //  would be pointing at the network node afterwards (addresses
+            //  for children, no attributes).  That is what this test's first
+            //  version did, and it reported a lost attribute that was never lost
+            const bool bSealed = pMsg->IsSealed ( );
+            P3PmsgItem& oBody = pMsg -> r_datn ( );
+            const bool bDesc   = oBody.IsDescendant ( );
+            const bool bAttr   = oBody.IsAttributed ( );
+            if ( bSealed || !bDesc || !bAttr )
+              std::printf ( "[sealwire] CAROL: still sealed=%s, attributes=%s, children=%s\n",
+                            bSealed ? "YES" : "no", bAttr ? "yes" : "NO", bDesc ? "yes" : "NO" );
+            if ( !bSealed && bDesc && bAttr )
+            {
+                P3PmsgObject oUi   = oBody.r_Attr().SelectObject ( L"ui" );
+                P3PmsgObject oBlob = oBody.r_Desc().SelectObject ( L"blob" );
+                P3PmsgObject oText = oBody.r_Desc().SelectObject ( L"text" );
+                if ( oUi.IsVoid ( ) || oBlob.IsVoid ( ) || oText.IsVoid ( ) )
+                  std::printf ( "[sealwire] CAROL: ui %s, blob %s, text %s; %u attribute(s),"
+                                " %u child(ren)\n",
+                                oUi.IsVoid ( ) ? "MISSING" : "found",
+                                oBlob.IsVoid ( ) ? "MISSING" : "found",
+                                oText.IsVoid ( ) ? "MISSING" : "found",
+                                (unsigned)oBody.r_Attr().GetCount ( ),
+                                (unsigned)oBody.r_Desc().GetCount ( ) );
+                if ( !oUi.IsVoid ( ) && !oBlob.IsVoid ( ) && !oText.IsVoid ( ) )
+                {
+                    P3PmsgItem iBlob ( oBlob );
+                    std::vector<char> vGot ( iBlob.r_data().c_size ( ) + 1 );
+                    const size_t cbGot = iBlob.r_data().c_vBlobCopy ( &vGot[0], vGot.size ( ) );
+                    const std::wstring wText = P3PmsgItem(oText).r_data().c_wstr ( );
+                    const std::wstring wUi   = P3PmsgItem(oUi  ).r_data().c_wstr ( );
+                    const bool bBlob = cbGot == g_vExpect.size ( ) &&
+                                       std::memcmp ( &vGot[0], &g_vExpect[0], cbGot ) == 0;
+                    const bool bText = wText == kWideNeedle;
+                    const bool bUi   = wUi == L"Seal.Note";
+                    bExact = bBlob && bText && bUi;
+                    if ( !bExact )
+                      std::printf ( "[sealwire] CAROL: blob %s (%u of %u bytes), text %s (%u chars),"
+                                    " ui %s\n", bBlob ? "ok" : "WRONG", (unsigned)cbGot,
+                                    (unsigned)g_vExpect.size ( ), bText ? "ok" : "WRONG",
+                                    (unsigned)wText.size ( ), bUi ? "ok" : "WRONG" );
+                }
+            }
+        }
+        catch ( P2Pevent *pEVT ) { if ( pEVT ) pEVT -> Cancel ( ); }
+        g_bCarolExact = bExact;
+        std::printf ( "[sealwire] CAROL received the P3P body: %s\n",
+                      bExact ? "EXACTLY the tree that was sent" : "NOT what was sent" );
+        std::fflush ( stdout );
+        if ( g_hCarolGot ) SetEvent ( g_hCarolGot );
+        return msgHANDLED;
     }
 
     //  Carol gets the body after her connection opened it
@@ -258,6 +346,26 @@ static bool SendOne ( WireHub& oAlice, size_t cbBody, DWORD dwWaitMs )
     g_vExpect = MakeBody ( cbBody );
     oAlice.PostP2PeerMsg ( new P2PeerMsg32 ( kAliceAddr, kCarolAddr, P2Pmsg_BCast,
                                              &g_vExpect[0], (P2Psize_t)cbBody ) );
+    return WaitForSingleObject ( g_hCarolGot, dwWaitMs ) == WAIT_OBJECT_0;
+}
+
+//  Phase 3: one P3P body, Alice -> Carol
+static bool SendNamed ( WireHub& oAlice, size_t cbBlob, DWORD dwWaitMs )
+{
+    g_bMidSawSealed = g_bMidSawPlain = g_bMidSawAddress = g_bMidSawWide = false;
+    g_cbMidFrame = g_cbMidBody = 0;
+    g_bCarolExact = false; g_cbCarol = 0;
+    ResetEvent ( g_hCarolGot );
+
+    g_vExpect = MakeBody ( cbBlob );
+    P2PeerMsg *pMsg = new P2PeerMsg ( kNamedId );
+    pMsg -> SetSource ( kAliceAddr );
+    pMsg -> SetDestin ( kCarolAddr );
+    P3PmsgItem& oBody = pMsg -> r_datn ( );
+    oBody.r_Attr().DeclareItem ( L"ui", P3PmsgData(L"Seal.Note"), true );
+    oBody.r_Desc() += P3PmsgItem ( L"blob", P3PmsgData(&g_vExpect[0], (VBLsize)cbBlob, VBLockData_BLOB16) );
+    oBody.r_Desc() += P3PmsgItem ( L"text", P3PmsgData(kWideNeedle) );
+    oAlice.PostP2PeerMsg ( pMsg );
     return WaitForSingleObject ( g_hCarolGot, dwWaitMs ) == WAIT_OBJECT_0;
 }
 
@@ -394,6 +502,35 @@ int main ( int argc, char *argv[] )
             }
             std::printf ( "[sealwire] phase 1 frame=%u (sealed body %u); phase 2 frame=%u\n",
                           cbFrame1, cbSealed1, (unsigned)g_cbMidFrame );
+
+            // ---- Phase 3: a P3P body ------------------------------------------
+            Log ( "--- phase 3: a message with an ID and a P3P body, sealed automatically ---" );
+            const bool bGot3 = SendNamed ( oAlice, 1024, 20000 );
+            if ( !bGot3 || !g_bCarolExact )
+            {
+                std::printf ( "FAIL: the P3P body did not arrive as the tree that was sent"
+                              " (got=%s, exact=%s)\n",
+                              bGot3 ? "yes" : "no", g_bCarolExact ? "yes" : "no" );
+                nExit = 1;
+            }
+            if ( !g_bMidSawSealed )
+            {
+                std::printf ( "FAIL: the middle forwarded the P3P body UNSEALED - the seal\n"
+                              "      skipped a message with no raw payload (UiBinding.md 4.8)\n" );
+                nExit = 1;
+            }
+            if ( g_bMidSawPlain || g_bMidSawWide )
+            {
+                std::printf ( "FAIL: the P3P body's plaintext is in the frame (blob=%s, wide=%s)\n",
+                              g_bMidSawPlain ? "YES" : "no", g_bMidSawWide ? "YES" : "no" );
+                nExit = 1;
+            }
+            if ( !g_bMidSawAddress )
+            {
+                std::printf ( "INCONCLUSIVE: the scanner did not find Carol's address in"
+                              " phase 3's frame\n" );
+                if ( nExit == 0 ) nExit = 3;
+            }
         }
 
         Log ( "shutdown begin" );

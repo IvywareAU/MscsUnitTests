@@ -268,7 +268,7 @@
 // The registered ctest run uses this seed unless argv overrides it, so a CI
 // failure is reproducible from the printed line alone.
 static const unsigned kDefaultSeed    = 0x5EEDF00Du;
-static const int      kDefaultIters   = 200;      // per case; 18 cases -> 3600 runs
+static const int      kDefaultIters   = 200;      // per case; 19 cases -> 3800 runs
 
 // The wire buffer.  RAISED from 16384 for ProductionPlan.md Stage 6 step 16,
 // which names the gap in one clause: "~2 KB frames, and nothing fuzzes AT THE
@@ -874,6 +874,7 @@ struct DriveResult
     int      nMsgs;
     unsigned nTurns;
     unsigned nFed;
+    bool     bLeftBuffer;   // a refusal left a frame in pUserDB2 (ownership ambiguous)
 };
 
 // Reproduce the completion the parser just asked for. Returns false when the
@@ -918,6 +919,7 @@ static void Drive(const Wire& oWire, Rng& oRng, bool bSplit, DriveResult* pRes)
 
     pRes->nMsgs    = 0;
     pRes->eOutcome = OUT_STALLED;
+    pRes->bLeftBuffer = false;
 
     // Every turn either breaks out or consumes at least one wire byte (Deliver
     // always has nWant >= 1, and returns false when the wire is empty), so this
@@ -950,6 +952,7 @@ static void Drive(const Wire& oWire, Rng& oRng, bool bSplit, DriveResult* pRes)
             if (!bRead)
             {
                 pRes->eOutcome = OUT_REFUSED;
+                pRes->bLeftBuffer = oOv.pUserDB2 != 0;   // case 18 asserts on it
                 oOv.pUserDB2 = 0;      // deliberate leak, see above
                 break;
             }
@@ -1015,7 +1018,9 @@ enum Expect
     EXP_MSG1,         // must produce exactly one P2PeerMsg
     EXP_MSG2,         // must produce exactly two
     EXP_REFUSE,       // must be refused outright
-    EXP_NOMSG         // must NOT produce a message (refuse or starve, either way)
+    EXP_NOMSG,        // must NOT produce a message (refuse or starve, either way)
+    EXP_REFUSE_OWNED  // must be refused AFTER the message adopted the frame, so
+                      // pUserDB2 is already clear: freed once, by the message
 };
 
 struct Case
@@ -1027,7 +1032,7 @@ struct Case
     Wire        oWire;
 };
 
-static const int kCases = 18;
+static const int kCases = 19;
 static Case      g_aCases[kCases];
 
 static void AddCase(int i, const char* pszName, const char* pszTargets,
@@ -1328,6 +1333,40 @@ static bool BuildCorpus(const Wire& oBase, const Wire& oBig)
             "P2Peerio.cpp:423 - m_dwMaxRecvSize EXACTLY must be ACCEPTED, not refused",
             EXP_NOMSG, false, HeaderOnly(32768, (unsigned char)VBLock_Addr32));
 
+    // ---- 18 -------------------------------------------------------------
+    // A WELL-FORMED image whose root cell is NOT a message prefix: the
+    // library's own serializer, on a P3PmsgBSTR whose root holds an INT32.
+    // Every block walk passes it, so it reaches the P2PeerMsg constructor.
+    // Until 2026-12-13 that constructor read the prefix with c_vBlob(), which
+    // threw AFTER the base had adopted the image: the base's destructor freed
+    // the image, then the OVERLAPPEDcon freed it again because a failed create
+    // "leaves it ours" - a DOUBLE FREE from one byte of any peer's frame
+    // (TargetcoreMFC/UiBinding.md 4.8). It must now be refused by
+    // RecvP2PeerMsg's prefix check, with the image freed once. In the kernel
+    // the old code's second free came from the connection's cleanup, which
+    // deletes pUserDB2; this harness never frees a buffer a refusal leaves behind (refer
+    // Drive), so the signal here is EXP_REFUSE_OWNED: the refusal must come
+    // with pUserDB2 already clear.
+    {
+        P3PmsgBSTR oNotAPrefix ( L"NotAPrefix", P3PmsgData((INT32)42) );
+        oNotAPrefix.PrepareP2Piomage ( ~(DWORD)0 );
+        const P2Piomage* pImage = oNotAPrefix.P2Piomage ( );
+        const UINT nImage = pImage ? P2Piomage_Sizeof ( pImage ) : 0;
+        if ( !nImage || nImage > kMaxWire )
+        {
+            oNotAPrefix.ReleaseP2Piomage ( );
+            Log ( "SETUP: the not-a-prefix frame could not be built" );
+            return false;
+        }
+        std::memset ( &w, 0, sizeof(w) );
+        std::memcpy ( w.b, pImage, nImage );
+        w.n = nImage;
+        oNotAPrefix.ReleaseP2Piomage ( );
+    }
+    AddCase(18, "root_not_prefix",
+            "P2Peerio RecvP2PeerMsg prefix check - the 2026-12-13 double free",
+            EXP_REFUSE_OWNED, false, w);
+
     return true;
 }
 
@@ -1523,6 +1562,17 @@ static void CheckExpectation(const Case& oCase, const DriveResult& oRes)
             Finding("a frame that must be REFUSED was not - the stage 2 bound "
                     "this case pins (see the case comment) is gone",
                     "unrefused");
+        break;
+    case EXP_REFUSE_OWNED:
+        if (oRes.eOutcome != OUT_REFUSED)
+            Finding("a frame whose root is not a message prefix was not refused",
+                    "unrefused");
+        else if (oRes.bLeftBuffer)
+            Finding("a frame the message had ADOPTED was refused by a throw that "
+                    "left it in pUserDB2 - the base had freed it, and the "
+                    "connection's cleanup frees it again (the 2026-12-13 double "
+                    "free; refer the P2PeerMsg image constructor's notes)",
+                    "doublefree");
         break;
     case EXP_NOMSG:
         if (oRes.nMsgs != 0)

@@ -139,6 +139,12 @@
 //             transit past the first common ancestor cannot work in that
 //             state, which is the failure the exemption existed to avoid.
 //             Check the Leaf's allow-list and Elsewhere.Peer's identity
+//   6  FAIL   phase 2b: an attested cross-branch relay of a message with an
+//             ID and a P3P BODY did not arrive intact. Until 2026-12-13 the
+//             attestation read Data(), which a P3P body does not have: the
+//             ORIGIN threw on its send path and dropped its own link, so
+//             nothing arrived (TargetcoreMFC/UiBinding.md 4.8). Refer
+//             P2PeerMsg::GetAttestPayload
 
 #include "stdafx.h"
 
@@ -179,6 +185,14 @@ static HANDLE      g_hControl   = NULL;   // phase 1 reached the Leaf
 static HANDLE      g_hRelay     = NULL;   // phase 2 reached the Leaf
 static HANDLE      g_hExempt    = NULL;   // phase 3 reached the Leaf
 static HANDLE      g_hForged    = NULL;   // phase 4 reached the Leaf - must not
+static HANDLE      g_hNamed     = NULL;   // phase 2b reached the Leaf, body intact
+
+// Phase 2b: a message with an ID and a P3P body, the shape every Ui.* message
+// and most application traffic has, rather than a P2PeerMsg32 payload. The
+// string carries a character outside the BMP, so the attestation's canonical
+// encoding meets a surrogate pair (two units on Windows, one wchar_t on Linux)
+static const wchar_t kNamedId   [] = L"Anc.Named";
+static const wchar_t kNamedText [] = L"caf\u00e9 \U0001F600";
 
 static void Log ( const char *msg )
 {
@@ -278,7 +292,65 @@ public:
         std::fflush ( stdout );
     }
 
+    // Phase 2b: the same relay, of a message with an ID and a P3P body
+    void PostNamed ( P2PaddrSTR strSource )
+    {
+        P2PeerMsg *pMsg = new P2PeerMsg ( kNamedId );
+        pMsg -> SetSource ( strSource );
+        pMsg -> SetDestin ( kLeafAddr );
+        P3PmsgItem& oBody = pMsg -> r_datn ( );
+        oBody.r_Attr().DeclareItem ( L"ui", P3PmsgData(L"Leaf.Region"), true );
+        oBody.r_Desc() += P3PmsgItem ( L"n", P3PmsgData((INT32)42) );
+        oBody.r_Desc() += P3PmsgItem ( L"x", P3PmsgData(2.5) );
+        oBody.r_Desc() += P3PmsgItem ( L"s", P3PmsgData(kNamedText) );
+        PostP2PeerMsg ( pMsg );
+        std::printf ( "[authancestor] %s posted '%s' with a P3P body to the Leaf sourced '%s'\n",
+                      RoleName(), N ( kNamedId ).c_str(), N ( strSource ).c_str() );
+        std::fflush ( stdout );
+    }
+
 protected:
+    // Phase 2b's message arrives by its ID, not as a BCast. The Leaf checks
+    // the body came through whole; anything else goes to the stock dispatch
+    virtual msgRESULT On_P2PeerMsg ( P2PaddrSTR strP2Paddr, UINT nCode, P2Pmsg_t nMsg
+                                   , P2PeerMsg *pMsg, void *pvExtra
+                                   , P2P_MSGHANDLERINFO *pHandlerInfo ) override
+    {
+        if ( m_eRole == RoleLeaf && pMsg && pMsg->c_name ( ) &&
+             wcscmp ( pMsg->c_name ( ), kNamedId ) == 0 )
+        {
+            bool bIntact = false;
+            try
+            {
+                P3PmsgItem& oBody = pMsg -> r_datn ( );
+                if ( oBody.IsAttributed ( ) && oBody.IsDescendant ( ) )
+                {
+                    P3PmsgObject oUi = oBody.r_Attr().SelectObject ( L"ui" );
+                    P3PmsgObject oN  = oBody.r_Desc().SelectObject ( L"n" );
+                    P3PmsgObject oX  = oBody.r_Desc().SelectObject ( L"x" );
+                    P3PmsgObject oS  = oBody.r_Desc().SelectObject ( L"s" );
+                    if ( !oUi.IsVoid() && !oN.IsVoid() && !oX.IsVoid() && !oS.IsVoid() )
+                    {
+                        const std::wstring wUi = P3PmsgItem(oUi).r_data().c_wstr ( );
+                        const std::wstring wS  = P3PmsgItem(oS ).r_data().c_wstr ( );
+                        bIntact = wUi == L"Leaf.Region" &&
+                                  P3PmsgItem(oN).r_data().c_int ( ) == 42 &&
+                                  P3PmsgItem(oX).r_data().c_double ( ) == 2.5 &&
+                                  wS == kNamedText;
+                    }
+                }
+            }
+            catch ( P2Pevent *pEVT ) { if ( pEVT ) pEVT -> Cancel ( ); }
+            std::printf ( "[authancestor] LEAF received '%s' from '%s', body %s\n",
+                          N ( kNamedId ).c_str(), N ( pMsg->GetSource() ).c_str(),
+                          bIntact ? "intact" : "WRONG" );
+            std::fflush ( stdout );
+            if ( bIntact && g_hNamed ) SetEvent ( g_hNamed );
+            return msgHANDLED;
+        }
+        return P2PeerHub::On_P2PeerMsg ( strP2Paddr, nCode, nMsg, pMsg, pvExtra, pHandlerInfo );
+    }
+
     // The Leaf is the hub whose admission gate is under test: it is the end of
     // the connection whose peer is an ancestor.
     virtual msgRESULT On_P2PeerBCast ( P2PeerMsg *pMsg ) override
@@ -373,6 +445,7 @@ int main ( int argc, char *argv[] )
     g_hExempt  = CreateEvent ( NULL, FALSE, FALSE, NULL );
     g_hRelay   = CreateEvent ( NULL, FALSE, FALSE, NULL );
     g_hForged  = CreateEvent ( NULL, FALSE, FALSE, NULL );
+    g_hNamed   = CreateEvent ( NULL, FALSE, FALSE, NULL );
 
     if ( !StartupP2Pmsg ( 16 ) ) { Log ( "SETUP: StartupP2Pmsg() failed" ); return 2; }
     WSADATA oWsaData;
@@ -593,6 +666,28 @@ int main ( int argc, char *argv[] )
                         Log ( "attested relay OK - the origin's signature carried "
                               "through both relays" );
 
+                        // ---- Phase 2b: the same relay, with a P3P body ----
+                        // Before phase 3 for the reason phase 3 gives: if
+                        // this fails the way it did before 2026-12-13, the
+                        // origin's link is DOWN, and nothing after it means
+                        // anything. Refer exit code 6
+                        Log ( "--- phase 2b: genuine relay of a message with an ID and a P3P body ---" );
+                        oOther.PostNamed ( kOtherAddr );
+                        if ( WaitForSingleObject ( g_hNamed, 15000 ) != WAIT_OBJECT_0 )
+                        {
+                            std::printf (
+                              "\nRESULT: FAIL - an attested cross-branch relay of a\n"
+                              "  message with an ID and a P3P body did not arrive intact.\n"
+                              "  Phase 2 shows the same route works for a P2PeerMsg32, so\n"
+                              "  the difference is the body: the attestation must cover it\n"
+                              "  (P2PeerMsg::GetAttestPayload) at the origin AND at the\n"
+                              "  Leaf's gate, and a body it cannot read must not take the\n"
+                              "  origin's link down with it.\n" );
+                            nExit = 6;
+                            break;
+                        }
+                        Log ( "attested P3P body OK - signed at the origin, verified at the Leaf" );
+
                         // ---- Phase 3: THE MIGRATION ----------------------
                         // RequireRelayAuth(false) on the leaf restores the old
                         // exemption exactly, and the same unattested claim the
@@ -708,6 +803,7 @@ int main ( int argc, char *argv[] )
     if ( g_hExempt  ) { CloseHandle ( g_hExempt  ); g_hExempt  = NULL; }
     if ( g_hRelay   ) { CloseHandle ( g_hRelay   ); g_hRelay   = NULL; }
     if ( g_hForged  ) { CloseHandle ( g_hForged  ); g_hForged  = NULL; }
+    if ( g_hNamed   ) { CloseHandle ( g_hNamed   ); g_hNamed   = NULL; }
     ScrubTempFiles();
     WSACleanup();
 

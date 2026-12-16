@@ -40,6 +40,9 @@
 #include "P2PeerioGcm.h"       // AES-256-GCM implementation of P2PeerioCrypto
 #include "P2PeerSeal.h"        // p2pseal end-to-end payload confidentiality
 
+#ifdef _MSC_VER
+#include <crtdbg.h>            // the dead-window swap case checks the debug heap
+#endif
 #ifndef _WIN32
 #include <sys/stat.h>          // stat/chmod - off Windows the file MODE is the key protection
 #endif
@@ -48,6 +51,7 @@
 
 #include <string>
 #include <vector>
+#include <memory>
 #include <thread>              // the c_name() race case drives it from two threads
 #include <atomic>
 #include <functional>
@@ -1215,6 +1219,142 @@ static void Test_UndeliverableCascade()
 }
 
 // ---------------------------------------------------------------------------
+// A window swap that cannot be posted
+//
+// A handler moves a message to a window's thread by returning
+// P2PeerContextSwap(hWnd, nMsg); SwapContextP2Pmsg then PostMessage's the
+// P2Pmsg to the window. It used to ignore the result and drop its pointer
+// either way, so a destroyed window, or a thread whose queue was full, lost
+// the message silently and leaked it (TargetcoreMFC/UiBinding.md, 4.1 and
+// plan step 4). Now a failed post leaves the P2Pmsg with DispatchP2Pmsg,
+// which releases it, and the source gets P2Pevent_UNDELIVERABLE.
+//
+// The window here is created and destroyed before the message is sent, so
+// the post fails with ERROR_INVALID_WINDOW_HANDLE every time. Windows only:
+// off Windows PostMessage is a stub that always succeeds (p2ptypes.h).
+// ---------------------------------------------------------------------------
+#ifdef _WIN32
+namespace {
+
+const wchar_t kSwapProbeId[] = L"SwapProbe";
+
+class SwapProbe : public P2PeerTarget
+{
+public:
+    HWND              m_hDead   = nullptr;
+    std::atomic<int>  m_nAsked  { 0 };
+    std::atomic<int>  m_nReports{ 0 };
+    std::atomic<long> m_hrLast  { 0 };
+
+    virtual msgRESULT
+      On_P2PeerMsg ( P2PaddrSTR, UINT, P2Pmsg_t, P2PeerMsg *pMsg, void *
+                   , P2P_MSGHANDLERINFO * ) override
+    {
+        if ( !pMsg || !pMsg->c_name() )
+          return msgCONTINUE;
+        if ( wcscmp ( pMsg->c_name(), kSwapProbeId ) == 0 )
+        {
+          ++m_nAsked;
+          return P2PeerContextSwap ( m_hDead, WM_APP_P2PeerTarget );
+        }
+        if ( pMsg->Map_MatchName ( P2Pmsg_Exception ) )
+        {
+          P2Pevent *pEVT = pMsg->ExtractP2Pevent ( );
+          if ( pEVT )
+          {
+            m_hrLast = (long)pEVT->GetHRESULT ( );
+            pEVT->Cancel ( false );
+          }
+          ++m_nReports;
+          return msgHANDLED;
+        }
+        return msgCONTINUE;
+    }
+};
+
+} // namespace
+
+static void Test_SwapToDeadWindow()
+{
+    TF_CASE("a swap to a destroyed window is reported undeliverable and does not leak")
+    {
+        static const P2PaddrSTR kHub = L"SwapDead.Hub";
+
+        SwapProbe oProbe;
+        oProbe.m_hDead = ::CreateWindowExW ( 0, L"STATIC", L"", 0, 0, 0, 0, 0
+                                           , HWND_MESSAGE, nullptr, nullptr, nullptr );
+        TF_CHECK(oProbe.m_hDead != nullptr);
+        if ( oProbe.m_hDead )
+          ::DestroyWindow ( oProbe.m_hDead );
+        TF_CHECK(!::IsWindow ( oProbe.m_hDead ));
+
+        P2PeerHub oHub ( kHub );
+        oHub.RequireAuth      ( false );
+        oHub.RequireSeal      ( false );
+        oHub.RequireRelayAuth ( false );
+        oHub.RegisterTarget   ( &oProbe, -1 );
+        HANDLE hThread = oHub.SpawnHub ( );
+        TF_CHECK(hThread != NULL);
+
+        auto WaitFor = [ ]( std::function<bool()> fnDone )
+        {
+            for ( int i = 0; i < 500 && !fnDone(); i++ )
+              Sleep ( 10 );
+            return fnDone ( );
+        };
+        auto Send = [&]( )
+        {
+            const wchar_t szPayload[] = L"to a dead window";
+            oProbe.PostP2PeerMsg ( new P2PeerMsg32 ( kHub, kHub, kSwapProbeId, szPayload
+                                                   , (P2Psize_t)sizeof(szPayload) ) );
+        };
+
+        if ( hThread )
+        {
+            // Twice: the first warms whatever the kernel creates lazily, and
+            // the second is measured. Both must be reported.
+            Send ( );
+            TF_CHECK(WaitFor ( [&]{ return oProbe.m_nReports >= 1; } ));
+            Sleep ( 100 );
+
+            // NOTES: Measured on the debug CRT heap, not g_P2PeerMsgInstances.
+            //        That counter is not balanced: it already reads below zero
+            //        (it wraps to 4294967290) by the time this case runs, so
+            //        some path decrements it without incrementing, and equality
+            //        across one message proves nothing either way.
+#if defined(_MSC_VER) && defined(_DEBUG)
+            _CrtMemState oBefore, oAfter, oDiff;
+            _CrtMemCheckpoint ( &oBefore );
+#endif
+            Send ( );
+            TF_CHECK(WaitFor ( [&]{ return oProbe.m_nReports >= 2; } ));
+            Sleep ( 100 );                       // let the report be released
+#if defined(_MSC_VER) && defined(_DEBUG)
+            _CrtMemCheckpoint ( &oAfter );
+            long long nBlocks = 0;
+            if ( _CrtMemDifference ( &oDiff, &oBefore, &oAfter ) )
+            {
+              nBlocks = (long long)oDiff.lCounts[_NORMAL_BLOCK] + oDiff.lCounts[_CLIENT_BLOCK];
+              if ( nBlocks > 0 )
+                printf ( "    heap grew by %lld block(s), %lld byte(s)\n", nBlocks
+                       , (long long)oDiff.lSizes[_NORMAL_BLOCK] + oDiff.lSizes[_CLIENT_BLOCK] );
+            }
+            TF_CHECK(nBlocks <= 0);              // the unposted message was released
+#endif
+
+            TF_CHECK_EQ(oProbe.m_nAsked.load(), 2);
+            TF_CHECK_EQ(oProbe.m_nReports.load(), 2);
+            TF_CHECK_EQ(oProbe.m_hrLast.load(), (long)P2Pevent_UNDELIVERABLE);
+        }
+
+        oHub.RemoveTarget ( &oProbe );
+        oHub.CloseHub ( );
+        if ( hThread ) { WaitForSingleObject ( hThread, 3000 ); CloseHandle ( hThread ); }
+    }
+}
+#endif // _WIN32
+
+// ---------------------------------------------------------------------------
 // p2pcng crypto primitives: HMAC/HKDF/AES-GCM/ECDH/ECDSA known-answer tests.
 //
 // SelfTest() carries published KATs (RFC 4231, RFC 5869), an OpenSSL-generated
@@ -2106,6 +2246,464 @@ static void Test_EventNotnSelfClose()
 }
 
 // ---------------------------------------------------------------------------
+// The payload a relay attestation covers (P2PeerMsg::GetAttestPayload)
+//
+// Until 2026-12-13 the attestation signed Data()/DataSize(), which exist only
+// for a raw payload: a message with an ID and a P3P body made the ORIGIN
+// throw on its send path and drop its link (TargetcoreMFC/UiBinding.md 4.8;
+// the network test is p2p_authancestor phase 2b). These cases pin what the
+// fix promises: a raw payload is covered exactly as before; a P3P body by an
+// encoding that survives copying, differs whenever the body does, refuses
+// what it cannot cover, and is the same bytes on every platform (the golden
+// vector, which this suite checks on Windows and on Linux).
+// ---------------------------------------------------------------------------
+static std::vector<unsigned char> AttestBytes ( P2PeerMsg& oMsg, bool *pbOk = nullptr )
+{
+    std::vector<unsigned char> vCanon;
+    const void *pv = nullptr;
+    size_t      cb = 0;
+    const bool  bOk = oMsg.GetAttestPayload ( vCanon, pv, cb );
+    if ( pbOk ) *pbOk = bOk;
+    if ( !bOk || !pv )
+      return std::vector<unsigned char> ( );
+    return std::vector<unsigned char> ( (const unsigned char *)pv, (const unsigned char *)pv + cb );
+}
+
+static P2PeerMsg* MakeAttestBody ( INT32 n, bool bWide = false, bool bSwap = false )
+{
+    P2PeerMsg *pMsg = new P2PeerMsg ( L"Attest.Body" );
+    pMsg -> SetSource ( L"Attest.A" );
+    pMsg -> SetDestin ( L"Attest.B" );
+    P3PmsgItem& oBody = pMsg -> r_datn ( );
+    oBody.r_Attr().DeclareItem ( L"ui", P3PmsgData(L"A"), true );
+    if ( bSwap )
+      oBody.r_Desc() += P3PmsgItem ( L"s", P3PmsgData(L"\U0001F600") );
+    if ( bWide )
+      oBody.r_Desc() += P3PmsgItem ( L"n", P3PmsgData((INT64)n) );
+    else
+      oBody.r_Desc() += P3PmsgItem ( L"n", P3PmsgData(n) );
+    if ( !bSwap )
+      oBody.r_Desc() += P3PmsgItem ( L"s", P3PmsgData(L"\U0001F600") );
+    return pMsg;
+}
+
+static void Test_AttestPayload()
+{
+    TF_CASE("relay attestation: a raw payload is covered by exactly Data()/DataSize(), as before")
+    {
+        static const wchar_t kText[] = L"raw payload";
+        P2PeerMsg32 oRaw ( L"Attest.A", L"Attest.B", P2Pmsg_BCast, kText, (P2Psize_t)sizeof(kText) );
+        std::vector<unsigned char> vCanon;
+        const void *pv = nullptr;
+        size_t      cb = 0;
+        TF_CHECK(oRaw.GetAttestPayload ( vCanon, pv, cb ));
+        TF_CHECK(pv == (const void *)oRaw.Data ( ));
+        TF_CHECK_EQ(cb, (size_t)oRaw.DataSize ( ));
+        TF_CHECK(vCanon.empty ( ));                  // nothing built: the bytes are the message's
+    }
+
+    TF_CASE("relay attestation: a P3P body is covered by a canonical encoding that survives copying")
+    {
+        std::unique_ptr<P2PeerMsg> spMsg ( MakeAttestBody ( 7 ) );
+        bool bOk = false;
+        const std::vector<unsigned char> vBody = AttestBytes ( *spMsg, &bOk );
+        TF_CHECK(bOk);
+        TF_CHECK(vBody.size ( ) > 17);
+
+        // A copy, and a copy into a heap of a different size (the compaction
+        // after a seal does that), give the same bytes
+        P2PeerMsg oCopy ( *spMsg );
+        TF_CHECK(AttestBytes ( oCopy ) == vBody);
+        P2PeerMsg oBig ( spMsg->GetP2Pmsgnn ( ), (VBLsize)16384 );   // within a 16-bit heap
+        oBig = *spMsg;
+        TF_CHECK(AttestBytes ( oBig ) == vBody);
+
+        // Asking leaves the message as it was: no node created, same bytes again
+        TF_CHECK(AttestBytes ( *spMsg ) == vBody);
+    }
+
+    TF_CASE("relay attestation: the encoding changes whenever the body does")
+    {
+        std::unique_ptr<P2PeerMsg> spA ( MakeAttestBody ( 7 ) );
+        std::unique_ptr<P2PeerMsg> spValue ( MakeAttestBody ( 8 ) );
+        std::unique_ptr<P2PeerMsg> spType  ( MakeAttestBody ( 7, true ) );
+        std::unique_ptr<P2PeerMsg> spOrder ( MakeAttestBody ( 7, false, true ) );
+        const std::vector<unsigned char> vA = AttestBytes ( *spA );
+        TF_CHECK(!vA.empty ( ));
+        TF_CHECK(AttestBytes ( *spValue ) != vA);    // a value
+        TF_CHECK(AttestBytes ( *spType  ) != vA);    // the same value, another type
+        TF_CHECK(AttestBytes ( *spOrder ) != vA);    // the same children, reordered
+        std::unique_ptr<P2PeerMsg> spAttr ( MakeAttestBody ( 7 ) );
+        spAttr -> r_datn().r_Attr().DeclareItem ( L"ui", P3PmsgData(L"B"), true );
+        TF_CHECK(AttestBytes ( *spAttr ) != vA);     // an attribute
+    }
+
+    TF_CASE("relay attestation: nesting deeper than the limit is refused, not followed")
+    {
+        std::unique_ptr<P2PeerMsg> spMsg ( new P2PeerMsg ( L"Attest.Deep" ) );
+        std::vector<std::unique_ptr<P3PmsgItem>> vLevels;
+        P3PmsgItem *pLevel = &spMsg -> r_datn ( );
+        for ( int i = 0; i <= P2PeerMsg::kAttestMaxDepth + 2; i++ )
+        {
+          pLevel -> r_Desc() += P3PmsgItem ( L"d", P3PmsgData((INT32)i) );
+          vLevels.emplace_back ( new P3PmsgItem ( pLevel->r_Desc().SelectObject ( L"d" ) ) );
+          pLevel = vLevels.back ( ).get ( );
+        }
+        bool bOk = true;
+        TF_CHECK(AttestBytes ( *spMsg, &bOk ).empty ( ));
+        TF_CHECK(!bOk);
+    }
+
+    TF_CASE("relay attestation: the encoding is the same bytes on every platform (golden vector)")
+    {
+        std::unique_ptr<P2PeerMsg> spMsg ( MakeAttestBody ( 7 ) );
+        const std::vector<unsigned char> vGot = AttestBytes ( *spMsg );
+        std::string strHex;
+        for ( unsigned char b : vGot ) { char sz[4]; std::snprintf ( sz, sizeof(sz), "%02x", b ); strHex += sz; }
+        //  Read field by field (P2PeerMsg.cpp, "The canonical encoding"):
+        //    tag "P2PeerMsg.P3P.v1\0"
+        //    root  name "Msg" (3 units), type 00 NULL
+        //      attributes: 1 -> "ui" (2 units), type 1a WSTR16, 1 unit 'A', no attrs, no children
+        //      children:   2 -> "n", type 05 INT32, 7 as 8 bytes LE, none, none
+        //                       "s", type 1a WSTR16, 2 units D83D DE00 (U+1F600), none, none
+        //  The same on Windows (2-byte wchar_t) and Linux (4-byte), which is
+        //  what makes it a golden vector
+        static const char kGolden[] =
+            "5032506565724d73672e5033502e7631" "00"
+            "030000004d0073006700" "00"
+            "01" "01000000"
+              "0200000075006900" "1a" "010000004100" "00" "00"
+            "01" "02000000"
+              "010000006e00" "05" "0700000000000000" "00" "00"
+              "0100000073001a" "020000003dd800de" "00" "00";
+        if ( strHex != kGolden )
+          std::printf ( "    got:    %s\n", strHex.c_str ( ) );
+        TF_CHECK(strHex == kGolden);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The end-to-end seal of a P3P body (P2PeerMsg::PackP3PBody / RestoreOpened)
+//
+// Until 2026-12-13 the seal skipped any message whose DataSize() was 0, which
+// is every message with an ID and a P3P body, so those crossed a relay
+// UNSEALED (TargetcoreMFC/UiBinding.md 4.8; the wire test is p2p_sealwire
+// phase 3). These cases pin the pieces the seal path now uses, with the
+// encryption itself left out: what is packed comes back as the same tree, a
+// marker and a tag must agree, a damaged image is refused, a raw payload is
+// handled exactly as before, and a stripped body is a plain blob to sign.
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// The image constructor's ownership contract (2026-12-13)
+//
+// P2PeerMsg(VBListIOmage*, len) used to read the prefix with c_vBlob() after
+// its base had adopted the image, and threw when the root was not a blob. The
+// base's destructor then freed the image, and P2Peerio::RecvP2PeerMsg - told a
+// failed create leaves the buffer the caller's - freed it again: a double free
+// from one byte of any peer's frame (TargetcoreMFC/UiBinding.md 4.8;
+// p2p_fuzzframe case 18 drives the receive path itself). The contract now:
+// a throw means the walk refused it and the buffer is the caller's; anything
+// else is adopted, and refused by IsPrefixValid() and a delete.
+// ---------------------------------------------------------------------------
+static VBListIOmage* OwnedImageOf ( P3PmsgBSTR& oMsg )
+{
+    oMsg.PrepareP2Piomage ( ~(DWORD)0 );
+    const P2Piomage *pImage = oMsg.P2Piomage ( );
+    const UINT n = pImage ? P2Piomage_Sizeof ( pImage ) : 0;
+    VBListIOmage *pDup = n ? Msgiomage_Duplicate ( *pImage, (VBLsize)n ) : nullptr;
+    oMsg.ReleaseP2Piomage ( );
+    return pDup;
+}
+
+static void Test_ImagePrefixContract()
+{
+    TF_CASE("image constructor: a root that is not a prefix is adopted, not thrown, and refused by IsPrefixValid")
+    {
+        P3PmsgBSTR oNotAPrefix ( L"NotAPrefix", P3PmsgData((INT32)42) );
+        VBListIOmage *pDup = OwnedImageOf ( oNotAPrefix );
+        TF_CHECK(pDup != nullptr);
+        if ( pDup )
+        {
+          P2PeerMsg *pMsg = nullptr;
+          bool bThrew = false;
+          try
+          {
+            pMsg = new P2PeerMsg ( pDup, (VBLsize)P2Piomage_Sizeof ( pDup ) );
+          }
+          catch ( P2Pevent *pEVT )
+          {
+            // The old behaviour.  Freeing pDup here, as RecvP2PeerMsg did, was
+            // the second free; so this test does not, and fails instead
+            bThrew = true;
+            if ( pEVT ) pEVT -> Cancel ( false );
+          }
+          TF_CHECK(!bThrew);
+          if ( pMsg )
+          {
+            TF_CHECK(!pMsg->IsPrefixValid ( ));
+            delete pMsg;                         // frees the adopted image, once
+          }
+        }
+    }
+
+    TF_CASE("image constructor: a real message's image keeps a valid prefix")
+    {
+        static const char kText[] = "prefix contract";
+        P2PeerMsg32 oMsg ( L"Prefix.A", L"Prefix.B", P2Pmsg_BCast, kText, (P2Psize_t)sizeof(kText) );
+        VBListIOmage *pDup = OwnedImageOf ( oMsg );
+        TF_CHECK(pDup != nullptr);
+        if ( pDup )
+        {
+          std::unique_ptr<P2PeerMsg> spMsg ( new P2PeerMsg ( pDup, (VBLsize)P2Piomage_Sizeof ( pDup ) ) );
+          TF_CHECK(spMsg->IsPrefixValid ( ));
+          TF_CHECK_EQ(spMsg->DataSize ( ), sizeof(kText));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Every single-byte flip of a message image: refused or adopted, never a crash
+//
+// Release only: a Debug build ASSERTs on a corrupt image by design, which this
+// harness would count as a failure. Two crashes, both reachable by any peer's
+// frame, found 2026-12-13 with exactly this loop on Linux Release
+// (TargetcoreMFC/UiBinding.md 4.8):
+//   - a double free when the image constructor threw after adopting the image
+//     (now: it throws only from the walk, so the buffer is ours to free here);
+//   - a read through a corrupted link inside AssertValid, the acceptance walk
+//     (now: P3PmsgCurs::Goto checks every block of an image heap first).
+// p2p_fuzzframe mutates frames at large; this pins the two shapes exactly.
+// ---------------------------------------------------------------------------
+#if defined(NDEBUG)
+static void FlipEveryByte ( const std::vector<unsigned char>& vImg, size_t nFrom
+                          , int& nRefused, int& nAdopted )
+{
+    for ( size_t i = nFrom; i < vImg.size ( ); i++ )
+    {
+        std::vector<unsigned char> vBad = vImg;
+        vBad[i] ^= 0xFF;
+        std::vector<UINT64> vAligned ( vBad.size ( ) / sizeof(UINT64) + 2 );
+        std::memcpy ( &vAligned[0], &vBad[0], vBad.size ( ) );
+        VBListIOmage *pDup = nullptr;
+        try { pDup = Msgiomage_Duplicate ( *(const VBListIOmage *)&vAligned[0], (VBLsize)vBad.size ( ) ); }
+        catch ( P2Pevent *pEVT ) { if ( pEVT ) pEVT -> Cancel ( false ); ++nRefused; continue; }
+        if ( !pDup ) { ++nRefused; continue; }
+        P2PeerMsg *pMsg = nullptr;
+        try { pMsg = new P2PeerMsg ( pDup, (VBLsize)P2Piomage_Sizeof ( pDup ) ); }
+        catch ( P2Pevent *pEVT )
+        {
+          if ( pEVT ) pEVT -> Cancel ( false );
+          P2Piomage_Release ( pDup );            // the walk refused it: ours
+          ++nRefused;
+          continue;
+        }
+        try
+        {
+          if ( !pMsg->IsPrefixValid ( ) ) { ++nRefused; }
+          else
+          {
+            (void)pMsg->IsSealed ( );              // what every inbound message gets first
+            pMsg -> AssertValid ( );                // then the acceptance walk
+            ++nAdopted;
+          }
+        }
+        catch ( P2Pevent *pEVT ) { if ( pEVT ) pEVT -> Cancel ( false ); ++nRefused; }
+        delete pMsg;
+    }
+}
+#endif
+
+static void Test_ImageFlips()
+{
+#if defined(NDEBUG)
+    TF_CASE("image flips (Release): every single-byte flip of a frame is refused or adopted, never a crash")
+    {
+        static const char kText[] = "every byte of this frame gets flipped once";
+        P2PeerMsg32 oMsg ( L"Flip.A", L"Flip.B", P2Pmsg_BCast, kText, (P2Psize_t)sizeof(kText) );
+        oMsg.TrimP2Piomage ( );
+        oMsg.PrepareP2Piomage ( ~(DWORD)0 );
+        const UINT n = oMsg.P2PiomageSize ( );
+        std::vector<unsigned char> vImg ( (const unsigned char *)oMsg.P2Piomage ( )
+                                        , (const unsigned char *)oMsg.P2Piomage ( ) + n );
+        oMsg.ReleaseP2Piomage ( );
+        int nRefused = 0, nAdopted = 0;
+        FlipEveryByte ( vImg, 0, nRefused, nAdopted );
+        TF_CHECK_EQ((size_t)( nRefused + nAdopted ), vImg.size ( ));
+        TF_CHECK(nRefused > 0);                  // the checks did refuse some
+    }
+
+    TF_CASE("image flips (Release): every single-byte flip of a sealed P3P body is refused or restored, never a crash")
+    {
+        std::unique_ptr<P2PeerMsg> spMsg ( MakeAttestBody ( 7 ) );
+        std::vector<unsigned char> vPacked;
+        TF_CHECK(spMsg->PackP3PBody ( vPacked ));
+        int nRefused = 0, nRestored = 0;
+        for ( size_t i = 19; i < vPacked.size ( ); i++ )
+        {
+          std::vector<unsigned char> vBad = vPacked;
+          vBad[i] ^= 0xFF;
+          std::unique_ptr<P2PeerMsg> spTry ( MakeAttestBody ( 7 ) );
+          spTry -> StripP3PBody ( );
+          spTry -> SetData ( spTry->c_name ( ), "x", 1 );
+          spTry -> SetSealed ( vBad.size ( ), true );
+          spTry->RestoreOpened ( &vBad[0], vBad.size ( ) ) ? ++nRestored : ++nRefused;
+        }
+        TF_CHECK_EQ((size_t)( nRefused + nRestored ), vPacked.size ( ) - 19);
+        TF_CHECK(nRefused > 0);
+    }
+#else
+    printf ( "    (image flips: Release only - a Debug build asserts on a corrupt image by design)\n" );
+#endif
+}
+
+static void Test_SealP3PBody()
+{
+    TF_CASE("P3P seal: what is packed is restored as the same tree, and the marker clears")
+    {
+        std::unique_ptr<P2PeerMsg> spMsg ( MakeAttestBody ( 7 ) );
+        const std::vector<unsigned char> vBefore = AttestBytes ( *spMsg );
+        TF_CHECK(spMsg->HasP3PBody ( ));
+        TF_CHECK(spMsg->HasBody ( ));
+        TF_CHECK_EQ(spMsg->DataSize ( ), (size_t)0);      // why the old seal skipped it
+
+        std::vector<unsigned char> vPacked;
+        TF_CHECK(spMsg->PackP3PBody ( vPacked ));
+        TF_CHECK(vPacked.size ( ) > 19);
+
+        // What the seal path does to the message once the block is made
+        static const unsigned char kBlock[] = { 0xA5, 0x5A, 0x01, 0x02, 0x03 };
+        spMsg -> StripP3PBody ( );
+        spMsg -> SetData ( spMsg->c_name ( ), kBlock, (P2Psize_t)sizeof(kBlock) );
+        spMsg -> SetSealed ( vPacked.size ( ), true );
+        TF_CHECK(!spMsg->HasP3PBody ( ));
+        TF_CHECK(spMsg->IsSealed ( ));
+        TF_CHECK(spMsg->IsSealedP3P ( ));
+        size_t cbHint = 0;
+        TF_CHECK(spMsg->IsSealed ( &cbHint ));
+        TF_CHECK_EQ(cbHint, vPacked.size ( ));
+
+        // A stripped body is a plain blob to the attestation: exactly Data()
+        std::vector<unsigned char> vCanon;
+        const void *pv = nullptr; size_t cb = 0;
+        TF_CHECK(spMsg->GetAttestPayload ( vCanon, pv, cb ));
+        TF_CHECK(pv == (const void *)spMsg->Data ( ));
+        TF_CHECK_EQ(cb, sizeof(kBlock));
+
+        // Opened: the tree comes back, byte for byte by the canonical encoding
+        TF_CHECK(spMsg->RestoreOpened ( &vPacked[0], vPacked.size ( ) ));
+        TF_CHECK(!spMsg->IsSealed ( ));
+        TF_CHECK(!spMsg->IsSealedP3P ( ));
+        TF_CHECK(spMsg->HasP3PBody ( ));
+        TF_CHECK(AttestBytes ( *spMsg ) == vBefore);
+    }
+
+    TF_CASE("P3P seal: the sealed message survives the send path (compact copy, then the wire image)")
+    {
+        std::unique_ptr<P2PeerMsg> spMsg ( MakeAttestBody ( 7 ) );
+        const std::vector<unsigned char> vBefore = AttestBytes ( *spMsg );
+        std::vector<unsigned char> vPacked;
+        TF_CHECK(spMsg->PackP3PBody ( vPacked ));
+        static const unsigned char kBlock[] = { 0xA5, 0x5A, 0x01, 0x02, 0x03 };
+        spMsg -> StripP3PBody ( );
+        spMsg -> SetData ( spMsg->c_name ( ), kBlock, (P2Psize_t)sizeof(kBlock) );
+        spMsg -> SetSealed ( vPacked.size ( ), true );
+
+        // What CompactSealed does: a fresh heap, the live items copied in
+        P2PeerMsg oCompact ( spMsg->GetP2Pmsgnn ( ), (VBLsize)8192 );
+        oCompact = *spMsg;
+        TF_CHECK(oCompact.IsSealedP3P ( ));
+
+        // What the wire does: the full image, rebuilt by the receive path's
+        // constructor from storage the receiver owns
+        oCompact.TrimP2Piomage ( );
+        oCompact.PrepareP2Piomage ( ~(DWORD)0 );
+        const UINT nImage = oCompact.P2PiomageSize ( );
+        std::vector<UINT64> vAligned ( nImage / sizeof(UINT64) + 2 );
+        std::memcpy ( &vAligned[0], oCompact.P2Piomage ( ), nImage );
+        oCompact.ReleaseP2Piomage ( );
+        VBListIOmage *pDup = Msgiomage_Duplicate ( *(const VBListIOmage *)&vAligned[0], (VBLsize)nImage );
+        TF_CHECK(pDup != nullptr);
+        if ( pDup )
+        {
+          std::unique_ptr<P2PeerMsg> spRecv ( new P2PeerMsg ( pDup, (VBLsize)P2Piomage_Sizeof ( pDup ) ) );
+          TF_CHECK(spRecv->IsSealedP3P ( ));
+          TF_CHECK(spRecv->RestoreOpened ( &vPacked[0], vPacked.size ( ) ));
+          P3PmsgItem& oBody = spRecv -> r_datn ( );
+          TF_CHECK(oBody.IsAttributed ( ));            // the ui attribute came through
+          TF_CHECK(oBody.IsDescendant ( ));
+          TF_CHECK(AttestBytes ( *spRecv ) == vBefore);
+        }
+    }
+
+    TF_CASE("P3P seal: a marker and a tag that disagree are refused, both ways")
+    {
+        std::unique_ptr<P2PeerMsg> spMsg ( MakeAttestBody ( 7 ) );
+        std::vector<unsigned char> vPacked;
+        TF_CHECK(spMsg->PackP3PBody ( vPacked ));
+
+        // A tagged body under a RAW marker: not turned into an application's bytes
+        std::unique_ptr<P2PeerMsg> spRawMark ( MakeAttestBody ( 7 ) );
+        spRawMark -> StripP3PBody ( );
+        spRawMark -> SetData ( spRawMark->c_name ( ), "x", 1 );
+        spRawMark -> SetSealed ( vPacked.size ( ), false );
+        TF_CHECK(!spRawMark->IsSealedP3P ( ));
+        TF_CHECK(!spRawMark->RestoreOpened ( &vPacked[0], vPacked.size ( ) ));
+
+        // Raw bytes under a P3P marker: not turned into a tree
+        static const unsigned char kRaw[] = "just application bytes, no tag at all";
+        std::unique_ptr<P2PeerMsg> spP3PMark ( MakeAttestBody ( 7 ) );
+        spP3PMark -> StripP3PBody ( );
+        spP3PMark -> SetData ( spP3PMark->c_name ( ), "x", 1 );
+        spP3PMark -> SetSealed ( sizeof(kRaw), true );
+        TF_CHECK(!spP3PMark->RestoreOpened ( kRaw, sizeof(kRaw) ));
+    }
+
+    TF_CASE("P3P seal: a damaged image is refused, not adopted")
+    {
+        std::unique_ptr<P2PeerMsg> spMsg ( MakeAttestBody ( 7 ) );
+        std::vector<unsigned char> vPacked;
+        TF_CHECK(spMsg->PackP3PBody ( vPacked ));
+        spMsg -> StripP3PBody ( );
+        spMsg -> SetData ( spMsg->c_name ( ), "x", 1 );
+        spMsg -> SetSealed ( vPacked.size ( ), true );
+
+        // NOTES: Truncations and a damaged header only.  What lies inside a
+        //        well-formed image is checked by the receive path's own
+        //        acceptance walk, the one every frame gets (p2p_fuzzframe
+        //        drives that), and in a Debug build some of its checks are
+        //        assertions - so random flips here would test the build type
+        // Cut short, just past the tag
+        std::vector<unsigned char> vShort ( vPacked.begin ( ), vPacked.begin ( ) + 19 + 8 );
+        TF_CHECK(!spMsg->RestoreOpened ( &vShort[0], vShort.size ( ) ));
+        // Cut short by one byte
+        std::vector<unsigned char> vOneShort ( vPacked.begin ( ), vPacked.end ( ) - 1 );
+        TF_CHECK(!spMsg->RestoreOpened ( &vOneShort[0], vOneShort.size ( ) ));
+        // The image header's size and its check word disagree
+        std::vector<unsigned char> vBadHdr = vPacked;
+        vBadHdr[19] ^= 0x01;
+        TF_CHECK(!spMsg->RestoreOpened ( &vBadHdr[0], vBadHdr.size ( ) ));
+        TF_CHECK(spMsg->IsSealed ( ));                  // nothing was adopted
+    }
+
+    TF_CASE("P3P seal: a raw payload is sealed and restored exactly as before")
+    {
+        static const char kText[] = "raw payload bytes";
+        P2PeerMsg32 oRaw ( L"Attest.A", L"Attest.B", P2Pmsg_BCast, kText, (P2Psize_t)sizeof(kText) );
+        TF_CHECK(!oRaw.HasP3PBody ( ));
+        TF_CHECK(oRaw.HasBody ( ));
+        std::vector<unsigned char> vPacked;
+        TF_CHECK(!oRaw.PackP3PBody ( vPacked ));             // nothing to pack: raw path
+        oRaw.SetData ( oRaw.c_name ( ), "sealed", 6 );
+        oRaw.SetSealed ( sizeof(kText) );
+        TF_CHECK(oRaw.IsSealed ( ));
+        TF_CHECK(!oRaw.IsSealedP3P ( ));                     // four-byte marker, as before
+        TF_CHECK(oRaw.RestoreOpened ( (const unsigned char *)kText, sizeof(kText) ));
+        TF_CHECK(!oRaw.IsSealed ( ));
+        TF_CHECK_EQ(oRaw.DataSize ( ), sizeof(kText));
+        TF_CHECK(std::memcmp ( oRaw.Data ( ), kText, sizeof(kText) ) == 0);
+    }
+}
+
 void RunTargetcoreSuite()
 {
     Test_NetAddrFastPath();
@@ -2116,6 +2714,13 @@ void RunTargetcoreSuite()
     Test_InMemoryTwoHubDelivery();
     Test_UndeliverableCascade();
     Test_UndeliverableReportBounded();
+#ifdef _WIN32
+    Test_SwapToDeadWindow();
+#endif
+    Test_AttestPayload();                // every platform: the golden vector is the point
+    Test_SealP3PBody();
+    Test_ImagePrefixContract();
+    Test_ImageFlips();
     // Restored 2026-08-14 with the ABI they cover. The note that stood here
     // said these were "preserved in MSCS_JavaBindings\Targetcore\" -- only the
     // wrapper SOURCES were ever copied there, never these cases, and that copy
