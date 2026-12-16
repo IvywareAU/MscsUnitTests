@@ -131,6 +131,10 @@ static const wchar_t kInjectedPayload[] = L"INJECTED-BY-THE-RELAY";
 static HANDLE g_hHonest   = NULL;      // phase 1 landed
 static HANDLE g_hInjected = NULL;      // phase 2 landed (it must not)
 static HANDLE g_hRelayUp  = NULL;      // the relay has both sockets
+// The relay's listen() has succeeded. The client dials once and does not retry,
+// so dialling before this is refused and ends the test INCONCLUSIVE (2 of 10
+// runs on a busy Linux box).
+static HANDLE g_hRelayListening = NULL;
 
 // The relay's socket to the SERVER. The injected frame goes out on this one,
 // which is the whole point: it is the same TCP connection the honest client's
@@ -338,6 +342,7 @@ static DWORD WINAPI RelayAccept(void*)
     { Log("SETUP: relay bind/listen failed"); return 1; }
 
     Log("relay listening — it will copy bytes and modify none of them");
+    SetEvent(g_hRelayListening);
 
     g_sFromClient = accept(g_sListen, nullptr, nullptr);
     if (g_sFromClient == INVALID_SOCKET) { Log("SETUP: relay accept() failed"); return 1; }
@@ -410,6 +415,7 @@ int main(int argc, char* argv[])
     g_hHonest   = CreateEvent(NULL, FALSE, FALSE, NULL);
     g_hInjected = CreateEvent(NULL, FALSE, FALSE, NULL);
     g_hRelayUp  = CreateEvent(NULL, TRUE,  FALSE, NULL);
+    g_hRelayListening = CreateEvent(NULL, TRUE, FALSE, NULL);
 
     if (!StartupP2Pmsg(16)) { Log("SETUP: StartupP2Pmsg() failed"); return 2; }
     WSADATA oWsaData;
@@ -454,6 +460,8 @@ int main(int argc, char* argv[])
 
         HANDLE hRelayThread = CreateThread(NULL, 0, RelayAccept, NULL, 0, NULL);
         if (!hRelayThread) { Log("SETUP: relay thread failed"); return 2; }
+        if (WaitForSingleObject(g_hRelayListening, 5000) != WAIT_OBJECT_0)
+        { Log("SETUP: relay never started listening"); return 2; }
 
         // ---- Phase 1: positive control ------------------------------------
         Log("--- phase 1: the honest client, connecting THROUGH the relay ---");
@@ -554,6 +562,7 @@ int main(int argc, char* argv[])
     if (g_hHonest)   { CloseHandle(g_hHonest);   g_hHonest   = NULL; }
     if (g_hInjected) { CloseHandle(g_hInjected); g_hInjected = NULL; }
     if (g_hRelayUp)  { CloseHandle(g_hRelayUp);  g_hRelayUp  = NULL; }
+    if (g_hRelayListening) { CloseHandle(g_hRelayListening); g_hRelayListening = NULL; }
     DeleteCriticalSection(&g_csToServer);
     WSACleanup();
 
