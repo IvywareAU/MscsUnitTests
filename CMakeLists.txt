@@ -857,6 +857,19 @@ add_test(NAME p2p_servicedialog COMMAND p2p_servicedialog)
 set_tests_properties(p2p_servicedialog PROPERTIES
     TIMEOUT 60 LABELS security)
 
+# p2p_cfgrace: the first events of a process raised on many threads at once, with
+# a P2Pmsg.cfg beside the executable. Fails on Msgcore 4.1.1 and earlier, where a
+# thread could act on the settings while another was still reading them. It has a
+# folder of its own because that file would reconfigure every test beside it.
+add_executable(p2p_cfgrace p2p_cfgrace.cpp)
+_mscs_test_common(p2p_cfgrace)
+target_link_libraries(p2p_cfgrace PRIVATE targetcore msgcore p2pplatform)
+set_target_properties(p2p_cfgrace PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cfgrace/$<CONFIG>")
+add_test(NAME p2p_cfgrace COMMAND p2p_cfgrace)
+set_tests_properties(p2p_cfgrace PROPERTIES
+    TIMEOUT 300 LABELS security)
+
 # p2p_pumpbound: does the queue-full diagnostic name the bound it just enforced?
 # ProductionPlan.md Stage 0 step 2. s_cP2PmsgMAX was 50000 and all seven sites
 # that tested the depth printed "pump is full, 10000 entries" - the literal had
