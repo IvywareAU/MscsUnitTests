@@ -430,9 +430,12 @@ JoinPath ( wchar_t *pszOut, size_t cchOut, LPCWSTR lpszDir, LPCWSTR lpszLeaf )
     size_t n = std::wcslen ( pszOut );
     if ( n + 1 < cchOut )
     {
-      // Backslash on both platforms: the library appends one, so comparing
-      // against anything else would assert the wrong separator.
+      // The platform's own separator, as the library joins since Msgcore 4.1.3
+#if defined(_WIN32)
       pszOut[n++] = L'\\';
+#else
+      pszOut[n++] = L'/';
+#endif
       pszOut[n]   = 0;
     }
     for ( size_t i = 0; lpszLeaf[i] && n + 1 < cchOut; i++ )

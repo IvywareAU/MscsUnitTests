@@ -30,6 +30,8 @@
 // The executable has a folder of its own (CMakeLists.txt) because the file it
 // writes, P2Pmsg.cfg, would reconfigure every test beside it.
 //
+// On Linux it needs Msgcore 4.1.3, which first found that file there.
+//
 // Exit code: 0 pass, 1 a round failed, 2 setup.
 
 #include "stdafx.h"
@@ -54,29 +56,6 @@ DirOf ( const char *pszPath )
     std::string s ( pszPath );
     size_t n = s.find_last_of ( "/\\" );
     return n == std::string::npos ? std::string ( "." ) : s.substr ( 0, n );
-}
-
-// The places a file beside the executable may be looked for
-// NOTES: Msgcore joins the folder and the name with a backslash on Linux too
-//        (measured on 4.1.1), where that is an ordinary character: it opens
-//        ".../cfgrace\\P2Pmsg.cfg", a file in the PARENT folder. Both spellings
-//        are written and read there, so this test is about the race alone and
-//        holds whether or not that is corrected.
-static std::vector<std::string>
-Beside ( const std::string& strDir, const char *pszName )
-{
-    std::vector<std::string> v { strDir + "/" + pszName };
-#if !defined(_WIN32)
-    v.push_back ( strDir + "\\" + pszName );
-#endif
-    return v;
-}
-
-static void
-RemoveBeside ( const std::string& strDir, const char *pszName )
-{
-    for ( const std::string& s : Beside ( strDir, pszName ) )
-      std::remove ( s.c_str ( ) );
 }
 
 // Starts kThreads threads, releases them together and waits for them
@@ -113,12 +92,8 @@ ChildLog ( const std::string& strDir )
       pEvent -> Cancel ( false );      // false: already displayed
     } );
 
-    std::string s;
-    for ( const std::string& strLog : Beside ( strDir, "cfgrace.log" ) )
-    {
-      std::ifstream f ( strLog, std::ios::binary );
-      s.append ( std::istreambuf_iterator<char> ( f ), std::istreambuf_iterator<char> ( ) );
-    }
+    std::ifstream f ( strDir + "/cfgrace.log", std::ios::binary );
+    std::string s ( ( std::istreambuf_iterator<char> ( f ) ), std::istreambuf_iterator<char> ( ) );
     int nMissing = 0;
     for ( int i = 0; i < kThreads; i++ )
       if ( s.find ( "cfgrace probe " + std::to_string ( i ) + "." ) == std::string::npos )
@@ -153,7 +128,8 @@ int main ( int argc, char *argv[] )
       return std::string ( argv[1] ) == "latch" ? ChildLatch ( ) : ChildLog ( strDir );
 
     std::setvbuf ( stdout, 0, _IONBF, 0 );
-    for ( const std::string& strCfg : Beside ( strDir, "P2Pmsg.cfg" ) )
+    const std::string strCfg = strDir + "/P2Pmsg.cfg";
+    const std::string strLog = strDir + "/cfgrace.log";
     {
       // Padded with comments to just under the 8191 bytes the library reads,
       // so that reading it takes long enough to be overlapped
@@ -174,7 +150,7 @@ int main ( int argc, char *argv[] )
       int nBad = 0;
       for ( int i = 0; i < kRounds; i++ )
       {
-        RemoveBeside ( strDir, "cfgrace.log" );
+        std::remove ( strLog.c_str ( ) );
 #if defined(_WIN32)
         // cmd.exe strips the outer pair of quotes
         std::string strCmd = "\"\"" + std::string ( argv[0] ) + "\" " + pszMode + "\"";
@@ -187,8 +163,8 @@ int main ( int argc, char *argv[] )
       std::printf ( "%s: %d of %d rounds failed\n", pszMode, nBad, kRounds );
       nFailed += nBad;
     }
-    RemoveBeside ( strDir, "cfgrace.log" );
-    RemoveBeside ( strDir, "P2Pmsg.cfg" );
+    std::remove ( strLog.c_str ( ) );
+    std::remove ( strCfg.c_str ( ) );
     std::printf ( nFailed ? "RESULT: FAIL\n" : "RESULT: PASS\n" );
     return nFailed ? 1 : 0;
 }

@@ -871,6 +871,21 @@ add_test(NAME p2p_cfgrace COMMAND p2p_cfgrace)
 set_tests_properties(p2p_cfgrace PROPERTIES
     TIMEOUT 300 LABELS security)
 
+# p2p_cfgsearch: where P2Pmsg.cfg is looked for - beside the executable, beside
+# Msgcore's library, and where P2PMSG_CONFIG says. Fails on Linux with Msgcore
+# 4.1.2 and earlier, which found none of them there. Its own folder, as above.
+#   STATUS: PASSES        (measured 2026-12-17, Windows Debug + Release, Linux)
+add_executable(p2p_cfgsearch p2p_cfgsearch.cpp)
+_mscs_test_common(p2p_cfgsearch)
+target_link_libraries(p2p_cfgsearch PRIVATE targetcore msgcore p2pplatform)
+target_compile_definitions(p2p_cfgsearch PRIVATE
+    MSGCORE_LIBRARY="$<TARGET_FILE:msgcore>")
+set_target_properties(p2p_cfgsearch PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cfgsearch/$<CONFIG>")
+add_test(NAME p2p_cfgsearch COMMAND p2p_cfgsearch)
+set_tests_properties(p2p_cfgsearch PROPERTIES
+    TIMEOUT 60 LABELS security)
+
 # p2p_pumpbound: does the queue-full diagnostic name the bound it just enforced?
 # ProductionPlan.md Stage 0 step 2. s_cP2PmsgMAX was 50000 and all seven sites
 # that tested the depth printed "pump is full, 10000 entries" - the literal had
