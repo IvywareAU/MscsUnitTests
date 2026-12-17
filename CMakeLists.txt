@@ -861,6 +861,7 @@ set_tests_properties(p2p_servicedialog PROPERTIES
 # a P2Pmsg.cfg beside the executable. Fails on Msgcore 4.1.1 and earlier, where a
 # thread could act on the settings while another was still reading them. It has a
 # folder of its own because that file would reconfigure every test beside it.
+#   STATUS: PASSES        (measured 2026-12-17, Windows Debug + Release, Linux)
 add_executable(p2p_cfgrace p2p_cfgrace.cpp)
 _mscs_test_common(p2p_cfgrace)
 target_link_libraries(p2p_cfgrace PRIVATE targetcore msgcore p2pplatform)
