@@ -33,6 +33,8 @@
 #include "P2PeerAppFields.hpp"  // app fields: MsgFieldAccessPlan.md F3
 #include "Msgexception.h"
 #include "Targetcore_c.h"      // the flat C surface (sink + handle-guard cases below)
+#include "Msgcore_c.h"         // the body of a message, through the C API (Test_CApiMsgBody)
+#include "MsgCurs.h"
 #include "P2PCngCrypto.h"      // p2pcng::SelfTest — crypto KATs
 #include "P2PIdentityStore.h"  // p2pcng identity storage — DPAPI / allow-list
 #include "P2PAuthLogin.h"      // p2pauth login proof — signature over the login
@@ -2704,6 +2706,141 @@ static void Test_SealP3PBody()
     }
 }
 
+// ---------------------------------------------------------------------------
+// A message's body through the flat C API (Targetcore 3.18.0, Msgcore 4.2.0;
+// the MsgcoreUiLayouts platform floor, gap G4): built with p2peermsg_body and
+// the msgcore_* functions, sent through a hub, read in a message sink -- all
+// through the C surfaces, as a binding in another language would.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct MsgSinkCapture
+{
+    HANDLE  hEvent = nullptr;
+    LONG    nCalls = 0;
+    wstring wsId, wsName, wsTexts;
+    int     nChildren = -1;
+    bool    bLentReadable = false, bDestroyRefused = false, bPostRefused = false;
+    P2PeerMsgHandle hSeen = nullptr;
+    P2PeerHubHandle hHub  = nullptr;
+};
+
+// Runs on the hub pump. Reads the body, then tries to free and to repost the
+// message it was lent, which must both be refused
+static int MsgSinkProbe(void* pvCtx, P2PeerMsgHandle hMsg)
+{
+    MsgSinkCapture* pCap = (MsgSinkCapture*)pvCtx;
+    pCap->hSeen = hMsg;
+    const wchar_t* pszId = p2peermsg_c_name(hMsg);
+    pCap->wsId = pszId ? pszId : L"";
+    MsgFieldHandle hBody = p2peermsg_body(hMsg);
+    if (hBody)
+    {
+        MsgAttrHandle  hAttr = msgcore_attr_from_field(hBody, 0);
+        MsgFieldHandle hName = hAttr ? msgcore_attr_select_item(hAttr, L"name") : nullptr;
+        if (hName) pCap->wsName = msgcore_field_get_wstr(hName);
+        msgcore_field_destroy(hName);
+        msgcore_attr_destroy(hAttr);
+        pCap->nChildren = msgcore_field_child_count(hBody);
+        for (int i = 0; i < pCap->nChildren; i++)
+        {
+            MsgFieldHandle h = msgcore_field_child_at(hBody, i);
+            if (h && msgcore_field_get_data_type(h) == MSGCORE_DATA_WSTR16)
+                pCap->wsTexts += wstring(msgcore_field_get_name(h)) + L"=" + msgcore_field_get_wstr(h) + L";";
+            msgcore_field_destroy(h);
+        }
+        msgcore_field_destroy(hBody);
+    }
+    p2peermsg_destroy(hMsg);                                      // refused: the pump's
+    pCap->bDestroyRefused = p2peermsg_c_name(hMsg) != nullptr;
+    pCap->bPostRefused    = p2peerhub_post_msg(pCap->hHub, hMsg) == hMsg;
+    pCap->bLentReadable   = p2peermsg_body(hMsg) != nullptr;
+    InterlockedIncrement(&pCap->nCalls);
+    if (pCap->hEvent) SetEvent(pCap->hEvent);
+    return 1;
+}
+
+} // namespace
+
+static void Test_CApiMsgBody()
+{
+    TF_CASE("p2peermsg_body: a body built through the C API, seen by C++")
+    {
+        P2PeerMsgHandle hMsg = p2peermsg_create_msgid(L"Ui.Set");
+        TF_CHECK(hMsg != nullptr);
+        MsgFieldHandle hBody = p2peermsg_body(hMsg);
+        TF_CHECK(hBody != nullptr);
+        MsgAttrHandle hAttr = msgcore_attr_from_field(hBody, 1);
+        msgcore_field_destroy(msgcore_attr_declare_wstr(hAttr, L"name", L"Combo", 1));
+        msgcore_attr_destroy(hAttr);
+        msgcore_field_destroy(hBody);
+        // Two children of one name, each through a fresh handle (Msgcore rule 2)
+        for (const wchar_t* psz : { L"first", L"second" })
+        {
+            hBody = p2peermsg_body(hMsg);
+            msgcore_field_destroy(msgcore_field_append_wstr(hBody, L"Text", psz));
+            msgcore_field_destroy(hBody);
+        }
+        P2PeerMsg& oMsg = *(P2PeerMsg*)hMsg;
+        TF_CHECK_EQ((int)oMsg.r_datn().r_Desc().GetCount(), 2);
+        TF_CHECK(oMsg.HasP3PBody());
+        P3PmsgCurs oCurs ( oMsg.r_datn().r_Desc() );
+        TF_CHECK(oCurs.Goto(1) && wcscmp(oCurs.r_item().r_data().c_wstr(), L"second") == 0);
+        TF_CHECK(p2peermsg_body(nullptr) == nullptr);
+        TF_CHECK(p2peermsg_body((P2PeerMsgHandle)&oCurs) == nullptr);
+        p2peermsg_destroy(hMsg);
+    }
+
+    TF_CASE("p2peerhub_set_msg_sink: a body sent through a hub and read in C; the lent message is guarded")
+    {
+        MsgSinkCapture oCap;
+        oCap.hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+        P2PeerHubHandle hHub = p2peerhub_create(L"UnitMesh.BodyHub");
+        TF_CHECK(hHub != nullptr);
+        oCap.hHub = hHub;
+        TF_CHECK_EQ(p2peerhub_set_msg_sink(hHub, MsgSinkProbe, &oCap), 1);
+        TF_CHECK_EQ(p2peerhub_set_msg_sink(nullptr, MsgSinkProbe, &oCap), 0);
+        p2peerhub_require_auth(hHub, 0);          // refer Test_CApiHubSink (step 8)
+        void* pvThread = p2peerhub_spawn_hub(hHub);
+        TF_CHECK(pvThread != nullptr);
+        if (pvThread)
+        {
+            P2PeerMsgHandle hMsg = p2peermsg_create_msgid(L"Ui.Set");
+            p2peermsg_set_source(hMsg, L"UnitMesh.Sender");
+            p2peermsg_set_destin(hMsg, L"UnitMesh.BodyHub");
+            MsgFieldHandle hBody = p2peermsg_body(hMsg);
+            MsgAttrHandle  hAttr = msgcore_attr_from_field(hBody, 1);
+            msgcore_field_destroy(msgcore_attr_declare_wstr(hAttr, L"name", L"List", 1));
+            msgcore_attr_destroy(hAttr);
+            msgcore_field_destroy(hBody);
+            for (const wchar_t* psz : { L"pear", L"pear", L"PEAR" })
+            {
+                hBody = p2peermsg_body(hMsg);
+                msgcore_field_destroy(msgcore_field_append_wstr(hBody, L"Entry", psz));
+                msgcore_field_destroy(hBody);
+            }
+            TF_CHECK(p2peerhub_post_msg(hHub, hMsg) == nullptr);
+            TF_CHECK(WaitForSingleObject(oCap.hEvent, 5000) == WAIT_OBJECT_0);
+            TF_CHECK_EQ((int)oCap.nCalls, 1);
+            TF_CHECK(oCap.wsId == L"Ui.Set");
+            TF_CHECK(oCap.wsName == L"List");
+            TF_CHECK_EQ(oCap.nChildren, 3);
+            TF_CHECK(oCap.wsTexts == L"Entry=pear;Entry=pear;Entry=PEAR;");
+            TF_CHECK(oCap.bDestroyRefused);
+            TF_CHECK(oCap.bPostRefused);
+            TF_CHECK(oCap.bLentReadable);
+            // Lent for the call only
+            TF_CHECK(p2peermsg_c_name(oCap.hSeen) == nullptr);
+            TF_CHECK(p2peermsg_body(oCap.hSeen) == nullptr);
+        }
+        p2peerhub_close_hub(hHub);
+        if (pvThread) { WaitForSingleObject((HANDLE)pvThread, 3000); CloseHandle((HANDLE)pvThread); }
+        TF_CHECK_EQ(p2peerhub_set_msg_sink(hHub, nullptr, nullptr), 1);
+        p2peerhub_destroy(hHub);
+        CloseHandle(oCap.hEvent);
+    }
+}
+
 void RunTargetcoreSuite()
 {
     Test_NetAddrFastPath();
@@ -2727,6 +2864,7 @@ void RunTargetcoreSuite()
     // has since been deleted too (it had fallen several fixes behind). They are
     // still the only cases in the tree that drive the flat C surface.
     Test_CApiHubSink();
+    Test_CApiMsgBody();
     Test_CApiHandleGuards();
     Test_CryptoSelfTest();
     Test_IdentityStore();
