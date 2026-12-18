@@ -1978,12 +1978,14 @@ set_tests_properties(p2p_hubdtorreport PROPERTIES TIMEOUT 60)
 # the second turned - ~0 to 1000 ms after it was set, whatever its delay. Ten
 # re-armed fires, each must land in [49, 250] ms on a monotonic clock. RED (1)
 # on 3.7.5 (Windows: 10 of 10 fires at 708..1014 ms). No sockets, so no port
-# and no RESOURCE_LOCK.
+# and no RESOURCE_LOCK. Exit 4 = SKIP: every bad fire was late AND a plain
+# 50 ms sleep in the same run took over 250 ms too (an idle VirtualBox VM
+# stalls like that), so the host cannot judge the timer.
 add_executable(p2p_timerres p2p_timerres.cpp)
 _mscs_test_common(p2p_timerres)
 target_link_libraries(p2p_timerres PRIVATE targetcore msgcore p2pplatform)
 add_test(NAME p2p_timerres COMMAND p2p_timerres)
-set_tests_properties(p2p_timerres PROPERTIES TIMEOUT 60)
+set_tests_properties(p2p_timerres PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 4)
 
 # p2p_sendgather: a burst on one link arrives whole and in order when the send
 # path gathers it (MSCS performance plan T3). Since Targetcore 3.9.0 the stock

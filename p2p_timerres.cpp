@@ -38,11 +38,23 @@
 //   fires all inside that window would take re-arming within ~200 ms of a
 //   second's start every time - it is red there.
 //
+//   Host control: while the timers run, a second thread does plain 50 ms
+//   sleeps (std::this_thread::sleep_for, no Targetcore) and records the
+//   slowest. An idle VirtualBox VM on a Windows host wakes its vCPUs late:
+//   measured 2026-12-18 at load 0.05, plain 50 ms sleeps took up to 585 ms
+//   (22 of 600 over 250 ms) and this test failed 9 of 60 runs with fires of
+//   375..490 ms. If every bad fire is LATE and a plain sleep in the same run
+//   was also over 250 ms, the machine cannot judge the timer: SKIP, not FAIL.
+//   An EARLY fire always fails, and so does a late fire on a machine whose
+//   plain sleeps were on time.
+//
 // VERDICT = process EXIT CODE:
 //   0  PASS          ten fires, each 49..250 ms
 //   1  FAIL          a fire outside the window
 //   2  SETUP         StartupP2Pmsg / SpawnHub failed
 //   3  INCONCLUSIVE  fewer than ten fires in 15 s (the positive control)
+//   4  SKIP          only late fires, and plain sleeps were late too (ctest
+//                    SKIP_RETURN_CODE)
 
 #include "stdafx.h"
 
@@ -110,6 +122,31 @@ class TimerHub : public P2PeerHub
       }
 };
 
+// Host control: plain 50 ms sleeps, no Targetcore, until told to stop.
+class SleepProbe
+{
+    public:
+      std::atomic<bool>      m_bStop { false };
+      std::atomic<long long> m_nMaxMs { 0 };
+      std::atomic<int>       m_nLate { 0 };     // sleeps over kHighMs
+      std::atomic<int>       m_nSleeps { 0 };
+
+      void Run ( )
+      {
+          while ( !m_bStop.load ( ) )
+          {
+              const Clock::time_point t0 = Clock::now ( );
+              std::this_thread::sleep_for ( std::chrono::milliseconds ( kDelayMs ) );
+              const long long ms = std::chrono::duration_cast<std::chrono::milliseconds> (
+                                       Clock::now ( ) - t0 ).count ( );
+              m_nSleeps.fetch_add ( 1 );
+              if ( ms > kHighMs ) m_nLate.fetch_add ( 1 );
+              long long cur = m_nMaxMs.load ( );
+              while ( ms > cur && !m_nMaxMs.compare_exchange_weak ( cur, ms ) ) { }
+          }
+      }
+};
+
 int main ( int, char *[] )
 {
     Log ( "p2p_timerres: a 50 ms PITimer fires 50 ms after it is set (T8)" );
@@ -118,12 +155,27 @@ int main ( int, char *[] )
     TimerHub *pHub = new TimerHub ( );
     pHub -> RequireAuth ( false );
     pHub -> RequireSeal ( false );
+
+    SleepProbe  oProbe;
+    std::thread oProbeThread ( [&oProbe] { oProbe.Run ( ); } );
+
     HANDLE hThread = pHub -> SpawnHub ( );
-    if ( !hThread ) { Log ( "SETUP: SpawnHub() failed" ); delete pHub; CleanupP2Pmsg ( ); return 2; }
+    if ( !hThread )
+    {
+        Log ( "SETUP: SpawnHub() failed" );
+        oProbe.m_bStop = true;
+        oProbeThread.join ( );
+        delete pHub;
+        CleanupP2Pmsg ( );
+        return 2;
+    }
 
     const Clock::time_point tGiveUp = Clock::now ( ) + std::chrono::seconds ( 15 );
     while ( pHub->m_nFires.load ( ) < kFires && Clock::now ( ) < tGiveUp )
         std::this_thread::sleep_for ( std::chrono::milliseconds ( 10 ) );
+
+    oProbe.m_bStop = true;
+    oProbeThread.join ( );
 
     std::vector<long long> vMs;
     {
@@ -142,15 +194,25 @@ int main ( int, char *[] )
         return 3;
     }
 
-    int nFail = 0;
+    int nFail = 0, nEarly = 0;
     for ( size_t i = 0; i < vMs.size ( ); ++i )
     {
         const bool bOk = vMs[i] >= kLowMs && vMs[i] <= kHighMs;
         std::printf ( "  %s  fire %2d: %lld ms\n", bOk ? "ok  " : "FAIL", (int)i + 1, vMs[i] );
         if ( !bOk ) ++nFail;
+        if ( vMs[i] < kLowMs ) ++nEarly;
     }
     std::printf ( "%d of %d fires outside [%lld, %lld] ms for a %d ms timer\n"
                 , nFail, kFires, kLowMs, kHighMs, kDelayMs );
+    std::printf ( "host control: %d plain %d ms sleeps, slowest %lld ms, %d over %lld ms\n"
+                , oProbe.m_nSleeps.load ( ), kDelayMs, oProbe.m_nMaxMs.load ( )
+                , oProbe.m_nLate.load ( ), kHighMs );
+
+    if ( nFail && nEarly == 0 && oProbe.m_nLate.load ( ) > 0 )
+    {
+        Log ( "SKIP: only late fires, and plain sleeps were late too - the host stalled" );
+        return 4;
+    }
     Log ( nFail ? "FAIL" : "PASS" );
     return nFail ? 1 : 0;
 }
