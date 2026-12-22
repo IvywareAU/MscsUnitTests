@@ -107,21 +107,23 @@ foreach(_cf control badtype longname attrtype)
     _mscs_test_common(msgfield_cf_${_cf})
     target_link_libraries(msgfield_cf_${_cf} PRIVATE msgcore p2pplatform)
 endforeach()
+# RESOURCE_LOCK build_tree: each of these runs a build in this one build tree, and two
+# MSBuilds there at once fail on each other's files (MSB4018, GetOutOfDateItems).
 add_test(NAME msgfield_cf_badtype
          COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
                  --target msgfield_cf_badtype --config $<CONFIG>)
 add_test(NAME msgfield_cf_longname
          COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
                  --target msgfield_cf_longname --config $<CONFIG>)
-set_tests_properties(msgfield_cf_badtype PROPERTIES TIMEOUT 300
+set_tests_properties(msgfield_cf_badtype PROPERTIES TIMEOUT 300 RESOURCE_LOCK build_tree
     PASS_REGULAR_EXPRESSION "MSG_FIELD: this value's type is not the field's declared type")
-set_tests_properties(msgfield_cf_longname PROPERTIES TIMEOUT 300
+set_tests_properties(msgfield_cf_longname PROPERTIES TIMEOUT 300 RESOURCE_LOCK build_tree
     PASS_REGULAR_EXPRESSION "a Msgcore name holds at most 63 UTF-16 units")
 # F6: the same refusal through a member's attribute view (MSG_FIELD_ATTRS).
 add_test(NAME msgfield_cf_attrtype
          COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
                  --target msgfield_cf_attrtype --config $<CONFIG>)
-set_tests_properties(msgfield_cf_attrtype PROPERTIES TIMEOUT 300
+set_tests_properties(msgfield_cf_attrtype PROPERTIES TIMEOUT 300 RESOURCE_LOCK build_tree
     PASS_REGULAR_EXPRESSION "MSG_FIELD: this value's type is not the field's declared type")
 
 # msgcore_u8_smoke / p2p_u8_smoke: the UTF-8 (_u8) C-API round-trips (§6). Prove a UTF-8
@@ -188,9 +190,14 @@ mscs_mesh_test(pipe_mesh)     # AF_UNIX (Linux) / named pipe (Windows)
 mscs_mesh_test(shm_mesh)      # shared memory, the pipe for control (p2p_performance §6.3a)
 mscs_mesh_test(shm_xproc)     # the same between two PROCESSES: traffic, a peer that dies, survival
 set_tests_properties(shm_xproc PROPERTIES TIMEOUT 180)
+# A test locks EVERY port it binds, the ones it derives (nPort + 1) and the ones
+# fixed in its source included. A port left out shows only when `ctest -j` happens
+# to overlap the two tests, and that order follows the timings of earlier runs.
 mscs_mesh_test(mix_con)       # one hub, Wsa + Pipe cons at once (Phase-4 exit)
+set_tests_properties(mix_con PROPERTIES RESOURCE_LOCK loopback_7811)    # and alex_test
 mscs_mesh_test(mix_con3)      # + Dmx: the TOCTOU-stall reproduction (run repeatedly)
-set_tests_properties(mix_con3 PROPERTIES TIMEOUT 60)
+set_tests_properties(mix_con3 PROPERTIES TIMEOUT 60
+    RESOURCE_LOCK loopback_7821)                                        # and p2p_authancestor
 
 # alex_test: the two-PROCESS cross-process TCP proof (§9) — a separate server + client process
 # (not the in-process meshes), over io_uring on Linux / Winsock IOCP on Windows. The exe is a
@@ -587,7 +594,7 @@ _mscs_test_common(p2p_authrelay)
 target_link_libraries(p2p_authrelay PRIVATE targetcore msgcore p2pplatform)
 add_test(NAME p2p_authrelay COMMAND p2p_authrelay 7816)
 set_tests_properties(p2p_authrelay PROPERTIES
-    TIMEOUT 60 RESOURCE_LOCK loopback_7816 LABELS security)
+    TIMEOUT 60 RESOURCE_LOCK "loopback_7816;loopback_7817" LABELS security)
 
 # p2p_sealhop: the gate none of the four above can close, because the party it
 # is about is a LEGITIMATE one. An intermediate hub routes on the destination
@@ -721,7 +728,7 @@ _mscs_test_common(p2p_sealbcast)
 target_link_libraries(p2p_sealbcast PRIVATE targetcore msgcore p2pplatform)
 add_test(NAME p2p_sealbcast COMMAND p2p_sealbcast 7846)
 set_tests_properties(p2p_sealbcast PROPERTIES
-    TIMEOUT 120 RESOURCE_LOCK loopback_7846 LABELS security)
+    TIMEOUT 120 RESOURCE_LOCK "loopback_7846;loopback_7847" LABELS security)
 
 # p2p_ucastgate: the upcast relay, and the bound nothing could measure.
 #
@@ -800,7 +807,7 @@ _mscs_test_common(p2p_ucastgate)
 target_link_libraries(p2p_ucastgate PRIVATE targetcore msgcore p2pplatform)
 add_test(NAME p2p_ucastgate COMMAND p2p_ucastgate 7860)
 set_tests_properties(p2p_ucastgate PROPERTIES
-    TIMEOUT 120 RESOURCE_LOCK loopback_7860 LABELS security)
+    TIMEOUT 120 RESOURCE_LOCK "loopback_7860;loopback_7861" LABELS security)
 
 # p2p_acceptcap: the gate for the peer that says NOTHING. Every other gate here
 # asks about a peer that has spoken - is its login real, is its source bound,
@@ -2077,7 +2084,7 @@ _mscs_test_common(p2p_authposture)
 target_link_libraries(p2p_authposture PRIVATE targetcore msgcore p2pplatform)
 add_test(NAME p2p_authposture COMMAND p2p_authposture 7838)
 set_tests_properties(p2p_authposture PROPERTIES
-    TIMEOUT 180 RESOURCE_LOCK loopback_7838 LABELS security)
+    TIMEOUT 180 RESOURCE_LOCK "loopback_7838;loopback_7839" LABELS security)
 
 # p2p_confchannel: is the cypher CONSULTED, or only INSTALLED?
 # Targetcore ProductionPlan.md F-S6-3, THREAT_MODEL.md, and the gate for the
@@ -2122,7 +2129,7 @@ _mscs_test_common(p2p_confchannel)
 target_link_libraries(p2p_confchannel PRIVATE targetcore msgcore p2pplatform)
 add_test(NAME p2p_confchannel COMMAND p2p_confchannel 7840)
 set_tests_properties(p2p_confchannel PROPERTIES
-    TIMEOUT 180 RESOURCE_LOCK loopback_7840 LABELS security)
+    TIMEOUT 180 RESOURCE_LOCK "loopback_7840;loopback_7841" LABELS security)
 
 # p2p_linktrust: is what a link may SKIP decided by what its transport can
 # VOUCH FOR, and does a relaxation stay inside the class it was granted to?
