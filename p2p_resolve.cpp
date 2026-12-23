@@ -62,6 +62,13 @@
 // proves the client reached the right address, and it happens before any login
 // this test would then have to provision keys for.
 //
+// HOW LONG IT WAITS: a dial that should arrive has kArriveMSec, and the poll
+// returns as soon as it does. The wait covers the lookup as well as the
+// connect, and the first NAME a process looks up on Windows also loads the DNS
+// client DLLs. In a Win32 process on a freshly started CI runner that has taken
+// seconds: with a 5 second wait this test failed once, on 2026-12-22, with
+// nothing wrong in the library. The time each arrival took is printed.
+//
 // VERDICT = process EXIT CODE:
 //   0  PASS   a name and a literal both arrived; an unresolvable name did not
 //   1  FAIL   a name did not arrive, or an unresolvable one did
@@ -76,6 +83,7 @@
 #include "P2PeerMsg.h"
 #include "Msgexception.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -83,6 +91,10 @@
 static const P2PaddrSTR kServerAddr = L"Rslv.Server";
 static const P2PaddrSTR kClientAddr = L"Rslv.Client";
 static const P2PaddrSTR kDomain     = L"Rslv.*";
+
+//  How long a dial is given before its tally is read - refer HOW LONG IT WAITS
+static const int kArriveMSec = 30000;  // should arrive; the poll returns early
+static const int kRefuseMSec =  5000;  // should not; always spent in full
 
 static void Log ( const char *msg )
 {
@@ -114,13 +126,14 @@ static long PollAccepted ( P2PeerConWsa *pSvc, long xTarget, int nMaxMSec )
     return xRead;
 }
 
-//  Stands a server and a client up, dials lpszTarget, answers the tally
+//  Stands a server and a client up, dials lpszTarget, answers the tally after
+//  at most nMaxMSec
 //  NOTES: A fresh pair per dial rather than one server re-dialled, so a phase
 //         cannot inherit a connection an earlier one left behind - which would
 //         report the previous phase's answer as this one's
 //       : -1 for a setup failure, so the caller can tell "did not arrive" from
 //         "never got as far as trying"
-static long DialAndCount ( LPCTSTR lpszTarget, short nPort )
+static long DialAndCount ( LPCTSTR lpszTarget, short nPort, int nMaxMSec )
 {
     if ( !StartupP2Pmsg ( 16 ) )
       return -1;
@@ -159,11 +172,17 @@ static long DialAndCount ( LPCTSTR lpszTarget, short nPort )
             P2PeerConWsa::ClientFactory ( kServerAddr, lpszTarget, nPort );
           if ( pCli )
           {
+            const auto tDialled = std::chrono::steady_clock::now ( );
             oClient.PostP2PeerCon ( pCli );
-            //  Five seconds. A resolvable name answers in milliseconds from the
-            //  cache; the budget is for the UNRESOLVABLE phase, which spends
-            //  whatever the platform's resolver spends before saying no
-            xAccepted = PollAccepted ( pSvc, 1, 5000 );
+            xAccepted = PollAccepted ( pSvc, 1, nMaxMSec );
+            if ( xAccepted == 1 )
+            {
+              const long long nMSec =
+                std::chrono::duration_cast<std::chrono::milliseconds>
+                  ( std::chrono::steady_clock::now ( ) - tDialled ).count ( );
+              std::printf ( "[resolve] arrived within %lld ms\n", nMSec );
+              std::fflush ( stdout );
+            }
           }
         }
 
@@ -195,7 +214,7 @@ int main ( int argc, char **argv )
     WSAStartup ( MAKEWORD(2,2), &oWsaData );
 
     // 1. THE CONTROL, first
-    const long xLiteral = DialAndCount ( _T("127.0.0.1"), nPort );
+    const long xLiteral = DialAndCount ( _T("127.0.0.1"), nPort, kArriveMSec );
     if ( xLiteral < 0 ) { Log ( "SETUP: hubs would not start" ); WSACleanup(); return 2; }
     if ( xLiteral != 1 )
     {
@@ -207,12 +226,13 @@ int main ( int argc, char **argv )
     Log ( "control: the literal 127.0.0.1 connected" );
 
     // 2. THE MEASUREMENT
-    const long xName = DialAndCount ( _T("localhost"), nPort );
+    const long xName = DialAndCount ( _T("localhost"), nPort, kArriveMSec );
     if ( xName < 0 ) { Log ( "SETUP: hubs would not start" ); WSACleanup(); return 2; }
 
     // 3. THE NEGATIVE CONTROL
     //    RFC 6761 reserves .invalid to never resolve
-    const long xBogus = DialAndCount ( _T("p2p-nonesuch.invalid"), nPort );
+    const long xBogus = DialAndCount ( _T("p2p-nonesuch.invalid"), nPort
+                                       , kRefuseMSec );
     if ( xBogus < 0 ) { Log ( "SETUP: hubs would not start" ); WSACleanup(); return 2; }
 
     WSACleanup ( );
