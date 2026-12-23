@@ -234,7 +234,7 @@ static int Drive ( const Wire &oWire, int *pnMsgs, CString *pstrWhy )
       catch ( P2Pevent *pEVT )
       {
         bool bRead = IsRecvRequest ( pEVT );
-        if ( !bRead && pstrWhy && pEVT ) *pstrWhy = pEVT->GetMessage();
+        if ( !bRead && pstrWhy && pEVT ) *pstrWhy = pEVT->GetMessage().GetString();
         if ( pEVT ) pEVT->Cancel ( false );   // silent dispose: no dialog
         if ( !bRead )
         {
@@ -447,7 +447,7 @@ int main ( int argc, char **argv )
         }
         catch ( P2Pevent *pEVT )
         {
-          if ( pEVT ) { strWhy = pEVT->GetMessage(); pEVT->Cancel ( false ); }
+          if ( pEVT ) { strWhy = pEVT->GetMessage().GetString(); pEVT->Cancel ( false ); }
           bLoaded = FALSE;
         }
         catch ( ... ) { bLoaded = FALSE; }
