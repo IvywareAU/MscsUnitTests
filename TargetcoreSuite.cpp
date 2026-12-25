@@ -2829,12 +2829,21 @@ static void Test_CApiMsgBody()
             TF_CHECK(oCap.bDestroyRefused);
             TF_CHECK(oCap.bPostRefused);
             TF_CHECK(oCap.bLentReadable);
-            // Lent for the call only
-            TF_CHECK(p2peermsg_c_name(oCap.hSeen) == nullptr);
-            TF_CHECK(p2peermsg_body(oCap.hSeen) == nullptr);
         }
         p2peerhub_close_hub(hHub);
-        if (pvThread) { WaitForSingleObject((HANDLE)pvThread, 3000); CloseHandle((HANDLE)pvThread); }
+        if (pvThread)
+        {
+            // Lent for the call only. The sink sets its event before it returns, and
+            // the loan ends after that, so look once the pump thread has ended.
+            const bool bEnded = WaitForSingleObject((HANDLE)pvThread, 5000) == WAIT_OBJECT_0;
+            TF_CHECK(bEnded);
+            if (bEnded)
+            {
+                TF_CHECK(p2peermsg_c_name(oCap.hSeen) == nullptr);
+                TF_CHECK(p2peermsg_body(oCap.hSeen) == nullptr);
+            }
+            CloseHandle((HANDLE)pvThread);
+        }
         TF_CHECK_EQ(p2peerhub_set_msg_sink(hHub, nullptr, nullptr), 1);
         p2peerhub_destroy(hHub);
         CloseHandle(oCap.hEvent);
