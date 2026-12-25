@@ -190,6 +190,35 @@ mscs_mesh_test(pipe_mesh)     # AF_UNIX (Linux) / named pipe (Windows)
 mscs_mesh_test(shm_mesh)      # shared memory, the pipe for control (p2p_performance §6.3a)
 mscs_mesh_test(shm_xproc)     # the same between two PROCESSES: traffic, a peer that dies, survival
 set_tests_properties(shm_xproc PROPERTIES TIMEOUT 180)
+
+# p2p_capipipe: a pipe between two PROCESSES through the flat C API alone, with
+# authentication on, a stranger as the control, and (Windows) the access list
+# p2peerconpipe_set_sddl asked for read back off the pipe. Targetcore 4.1.0.
+#   STATUS: PASSES        (measured 2026-12-26, Windows Release + Debug, Linux gcc Debug + TSan)
+add_executable(p2p_capipipe p2p_capipipe.cpp)
+_mscs_test_common(p2p_capipipe)
+target_link_libraries(p2p_capipipe PRIVATE targetcore msgcore p2pplatform)
+add_test(NAME p2p_capipipe COMMAND p2p_capipipe)
+set_tests_properties(p2p_capipipe PROPERTIES TIMEOUT 120 LABELS security)
+
+# p2p_pipedial: how soon a pipe client is in when its first try fails. 20 s until
+# Targetcore 4.1.0, and up to 160 s for 20 clients at once; refer the file.
+# Pipe names carry the pid, so the entries run side by side.
+add_executable(p2p_pipedial p2p_pipedial.cpp)
+_mscs_test_common(p2p_pipedial)
+target_link_libraries(p2p_pipedial PRIVATE targetcore msgcore p2pplatform)
+add_test(NAME p2p_pipedial_burst      COMMAND p2p_pipedial burst)
+add_test(NAME p2p_pipedial_burst_shm  COMMAND p2p_pipedial burst --shm)
+add_test(NAME p2p_pipedial_absent     COMMAND p2p_pipedial absent)
+add_test(NAME p2p_pipedial_absent_shm COMMAND p2p_pipedial absent --shm)
+add_test(NAME p2p_pipedial_delay      COMMAND p2p_pipedial delay)
+set_tests_properties(p2p_pipedial_burst p2p_pipedial_burst_shm p2p_pipedial_absent
+    p2p_pipedial_absent_shm p2p_pipedial_delay PROPERTIES TIMEOUT 120)
+if(WIN32)
+    add_test(NAME p2p_pipedial_taken COMMAND p2p_pipedial taken)
+    set_tests_properties(p2p_pipedial_taken PROPERTIES TIMEOUT 120)
+endif()
+
 # A test locks EVERY port it binds, the ones it derives (nPort + 1) and the ones
 # fixed in its source included. A port left out shows only when `ctest -j` happens
 # to overlap the two tests, and that order follows the timings of earlier runs.

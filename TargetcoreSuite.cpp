@@ -1062,6 +1062,101 @@ static void Test_CApiHandleGuards()
 }
 
 // ---------------------------------------------------------------------------
+// The flat C API's named pipes (Targetcore 4.1.0): what is refused before a
+// connection exists. p2p_capipipe carries traffic over one.
+// ---------------------------------------------------------------------------
+static void Test_CApiPipeGuards()
+{
+    TF_CASE("p2peerconpipe factories take a local pipe name and nothing else")
+    {
+        static const wchar_t* const apszBad[] = {
+            L"", L"MyApp", L"\\\\.\\pipe\\", L"\\\\.\\pipe",
+            L"\\\\server\\pipe\\MyApp", L"\\\\localhost\\pipe\\MyApp",
+            L"\\\\.\\pipe\\a\\b", L"\\\\.\\pipe\\a/b",
+            L"\\\\.\\pipe\\..\\UNC\\host\\pipe\\x", L"C:\\pipe\\MyApp" };
+        for (const wchar_t* psz : apszBad)
+        {
+            TF_CHECK(p2peerconpipe_client_factory (L"PipeSuite.X", psz) == nullptr);
+            TF_CHECK(p2peerconpipe_service_factory(L"PipeSuite.X", psz) == nullptr);
+        }
+        const std::wstring sMax = L"\\\\.\\pipe\\" + std::wstring(247, L'n');   // 256 in all
+        P2PeerConPipeHandle hMax = p2peerconpipe_client_factory(L"PipeSuite.X", sMax.c_str());
+        TF_CHECK(hMax != nullptr);
+        p2peerconpipe_destroy(hMax);
+        TF_CHECK(p2peerconpipe_client_factory(L"PipeSuite.X", (sMax + L"n").c_str()) == nullptr);
+
+        TF_CHECK(p2peerconpipe_client_factory (nullptr, L"\\\\.\\pipe\\MyApp") == nullptr);
+        TF_CHECK(p2peerconpipe_service_factory(L"PipeSuite.X", nullptr)          == nullptr);
+        TF_CHECK(p2peerconpipe_client_factory_u8 (nullptr, "\\\\.\\pipe\\MyApp") == nullptr);
+        TF_CHECK(p2peerconpipe_service_factory_u8("PipeSuite.X", nullptr)        == nullptr);
+        TF_CHECK(p2peerconpipe_client_factory_u8 ("PipeSuite.X", "\\\\server\\pipe\\MyApp") == nullptr);
+    }
+
+    TF_CASE("p2peerconpipe_set_sddl: service only, and only a string that restricts")
+    {
+        P2PeerConPipeHandle hSvc = p2peerconpipe_service_factory(L"PipeSuite.*", L"\\\\.\\pipe\\PipeSuite");
+        P2PeerConPipeHandle hCli = p2peerconpipe_client_factory_u8("PipeSuite.S", "//./pipe/PipeSuite");
+        TF_CHECK(hSvc != nullptr);
+        TF_CHECK(hCli != nullptr);
+#ifdef _WIN32
+        const int nGood = 1;
+#else
+        const int nGood = 0;                 // nothing there would honour it
+#endif
+        const wchar_t* pszGood = L"D:P(A;;FA;;;SY)(A;;FA;;;OW)(A;;GRGW;;;IU)";
+        TF_CHECK_EQ(p2peerconpipe_set_sddl   (hSvc, pszGood), nGood);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl_u8(hSvc, "D:P(A;;FA;;;OW)"), nGood);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl   (hCli, pszGood), 0);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl   (hSvc, nullptr), 0);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl_u8(hSvc, nullptr), 0);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl   (hSvc, L""), 0);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl   (hSvc, L"everyone please"), 0);
+        // Both PARSE, and to Windows both mean full access for everyone
+        TF_CHECK_EQ(p2peerconpipe_set_sddl   (hSvc, L"O:SY"), 0);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl   (hSvc, L"D:NO_ACCESS_CONTROL"), 0);
+        p2peerconpipe_destroy(hSvc);
+        p2peerconpipe_destroy(hCli);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl(hSvc, pszGood), 0);   // destroyed
+        p2peerconpipe_destroy(hSvc);                             // twice: a no-op
+        p2peerconpipe_destroy(nullptr);
+    }
+
+    TF_CASE("a pipe handle is not a socket handle; a posted one is the hub's")
+    {
+        const std::wstring sPipe = L"\\\\.\\pipe\\PipeSuite_"
+                                 + std::to_wstring((unsigned long)GetCurrentProcessId());
+        P2PeerConPipeHandle hPipe = p2peerconpipe_service_factory(L"PipeSuite.*", sPipe.c_str());
+        P2PeerConWsaHandle  hWsa  = p2peerconwsa_service_factory(L"PipeSuite.*", 7899);
+        TF_CHECK(hPipe != nullptr);
+        TF_CHECK(hWsa  != nullptr);
+        TF_CHECK_EQ(p2peerconwsa_get_mode(hPipe), 0);
+        TF_CHECK_EQ(p2peerconwsa_listen(hPipe), 0);
+        TF_CHECK_EQ(p2peerconpipe_set_sddl(hWsa, L"D:P(A;;FA;;;OW)"), 0);
+        p2peerconwsa_destroy(hPipe);                             // wrong kind: refused
+        p2peerconpipe_destroy(hWsa);
+        TF_CHECK_EQ(p2peerconwsa_get_mode(hWsa), 2);             // both still there
+
+        // A hub that is not running refuses the connection and the caller keeps it
+        P2PeerHubHandle hHub = p2peerhub_create(L"PipeSuite.Hub");
+        p2peerhub_require_auth(hHub, 0);
+        TF_CHECK_EQ(p2peerhub_post_con(hHub, hPipe, 0), 0);
+        TF_CHECK_EQ(p2peerhub_post_con(hHub, nullptr, 0), 0);
+        TF_CHECK_EQ(p2peerhub_post_con(hHub, hHub, 0), 0);
+
+        void* pvThread = p2peerhub_spawn_hub(hHub);
+        TF_CHECK(pvThread != nullptr);
+        TF_CHECK_EQ(p2peerhub_post_con(hHub, hPipe, 0), 1);      // still valid, so it was kept
+        TF_CHECK_EQ(p2peerconpipe_set_sddl(hPipe, L"D:P(A;;FA;;;OW)"), 0);
+        p2peerconpipe_destroy(hPipe);                            // the hub's now: refused
+        TF_CHECK_EQ(p2peerhub_post_con(hHub, hPipe, 0), 0);
+        p2peerhub_close_hub(hHub);
+        if (pvThread) CloseHandle((HANDLE)pvThread);
+        p2peerhub_destroy(hHub);
+        p2peerconwsa_destroy(hWsa);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The undeliverable cascade
 //
 // P2PeerTarget::RouteP2PeerMsg is the framework's undeliverable fallback: it
@@ -2875,6 +2970,7 @@ void RunTargetcoreSuite()
     Test_CApiHubSink();
     Test_CApiMsgBody();
     Test_CApiHandleGuards();
+    Test_CApiPipeGuards();
     Test_CryptoSelfTest();
     Test_IdentityStore();
     Test_LoginAuth();
